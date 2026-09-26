@@ -2,6 +2,7 @@ import argparse
 import json
 import sys
 import os
+import re
 import hashlib
 import subprocess
 import ast
@@ -19,6 +20,155 @@ from delegate import load_env, project_info
 from repo_identity import validate_repo_name, reject_flag_like, InvalidRepoIdentity  # noqa: F401 (InvalidRepoIdentity re-exported as code_index.InvalidRepoIdentity for callers)
 import delegate
 from rules_index import get_model
+
+
+_IDENT_PATH_DELIM_RE = re.compile(r"[.:/\\\-]+")
+_IDENT_UNDERSCORE_RE = re.compile(r"_+")
+_CAMEL_ACRONYM_RE = re.compile(r"([A-Z]+)([A-Z][a-z])")
+_CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
+_TSQUERY_TOKEN_RE = re.compile(r"[^\W]+", flags=re.UNICODE)
+
+RRF_K = 60
+HYBRID_CANDIDATES = 50
+
+
+def expand_identifiers(text: str) -> str:
+    """Expand code identifiers into searchable sub-tokens while keeping originals.
+
+    Splits ``camelCase``, ``PascalCase``, acronym boundaries (``XMLHttpRequest``),
+    ``snake_case``, ``kebab-case``, and dotted/colon/slash paths (``a.b.c``,
+    ``ns::sym``), keeping every original whitespace-delimited token as well.
+    Safe on empty strings and non-ASCII text (e.g. Persian/French queries).
+    """
+    if not text:
+        return ""
+    tokens: list[str] = []
+    seen: set[str] = set()
+
+    def _add(tok: str) -> None:
+        tok = tok.strip()
+        if not tok:
+            return
+        if tok not in seen:
+            seen.add(tok)
+            tokens.append(tok)
+
+    for raw in text.split():
+        _add(raw)
+        for seg in _IDENT_PATH_DELIM_RE.split(raw):
+            if not seg:
+                continue
+            _add(seg)
+            for part in _IDENT_UNDERSCORE_RE.split(seg):
+                if not part:
+                    continue
+                _add(part)
+                split_camel = _CAMEL_BOUNDARY_RE.sub(
+                    r"\1 \2", _CAMEL_ACRONYM_RE.sub(r"\1 \2", part)
+                )
+                for sub in split_camel.split():
+                    _add(sub)
+    return " ".join(tokens)
+
+
+def _chunk_search_text(
+    chunk_text: str,
+    symbol: str | None = None,
+    parent_symbol: str | None = None,
+    rel_path: str | None = None,
+) -> str:
+    parts = [p for p in (symbol, parent_symbol, rel_path, chunk_text) if p]
+    return expand_identifiers(" ".join(parts))
+
+
+def _build_lexical_tsquery(query: str) -> str:
+    """Build a safe OR-joined Postgres ``to_tsquery('simple', ...)`` string.
+
+    Uses identifier expansion and strips non-word punctuation so user queries
+    can never trigger a ``tsquery`` syntax error. Returns ``""`` when no word
+    tokens remain.
+    """
+    expanded = expand_identifiers(query)
+    if not expanded:
+        return ""
+    seen: set[str] = set()
+    terms: list[str] = []
+    for tok in _TSQUERY_TOKEN_RE.findall(expanded):
+        low = tok.lower()
+        if low and low not in seen:
+            seen.add(low)
+            terms.append(low)
+    return " | ".join(terms)
+
+
+def rrf_fuse(
+    ranked_lists: list[list[dict]],
+    k: int = RRF_K,
+    limit: int | None = None,
+) -> list[dict]:
+    """Reciprocal Rank Fusion (``1 / (k + rank)``, 1-indexed) over ranked hit lists.
+
+    Preserves the first-seen hit dict for each unique chunk (keyed by ``id``,
+    falling back to ``(repo, path, start_line, end_line)``) and copies a
+    non-null ``distance`` from any later leg that has one. Tie-breaking is
+    deterministic: ``(-rrf_score, best_rank, key_str)``.
+    """
+    scores: dict[object, float] = {}
+    best_rank: dict[object, int] = {}
+    merged: dict[object, dict] = {}
+
+    for hits in ranked_lists:
+        for rank, hit in enumerate(hits, start=1):
+            hid = hit.get("id")
+            key: object = (
+                hid
+                if hid is not None
+                else (
+                    hit.get("repo"),
+                    hit.get("path"),
+                    hit.get("start_line"),
+                    hit.get("end_line"),
+                )
+            )
+            scores[key] = scores.get(key, 0.0) + (1.0 / (k + rank))
+            if key not in best_rank or rank < best_rank[key]:
+                best_rank[key] = rank
+            if key not in merged:
+                merged[key] = dict(hit)
+            elif merged[key].get("distance") is None and hit.get("distance") is not None:
+                merged[key]["distance"] = hit["distance"]
+
+    ordered_keys = sorted(
+        scores.keys(),
+        key=lambda key: (-scores[key], best_rank[key], str(key)),
+    )
+    out = []
+    for key in ordered_keys:
+        row = dict(merged[key])
+        row["rrf_score"] = scores[key]
+        out.append(row)
+    if limit is not None:
+        return out[:limit]
+    return out
+
+
+def _build_where_clause(
+    repo: str | None,
+    all_repos: bool,
+    path_prefix: str | None,
+) -> tuple[str, list]:
+    """Build SQL WHERE fragment and positional params for repo/path filtering."""
+    clauses: list[str] = []
+    params: list = []
+    if not all_repos:
+        clauses.append("repo = %s")
+        params.append(repo)
+    if path_prefix:
+        clauses.append("path LIKE %s")
+        params.append(f"{path_prefix}%")
+    if not clauses:
+        return "", []
+    return "WHERE " + " AND ".join(clauses), params
 
 
 def _project_info_for(repo_path: Path):
@@ -59,12 +209,21 @@ def init_db(conn):
                 chunk text,
                 chunk_hash text,
                 repo_commit text,
-                embedding vector(384)
+                embedding vector(384),
+                search_tsv tsvector
             );
+        """)
+        cur.execute("""
+            ALTER TABLE code_chunks
+            ADD COLUMN IF NOT EXISTS search_tsv tsvector;
         """)
         cur.execute("""
             CREATE INDEX IF NOT EXISTS code_chunks_embedding_idx 
             ON code_chunks USING hnsw (embedding vector_cosine_ops);
+        """)
+        cur.execute("""
+            CREATE INDEX IF NOT EXISTS code_chunks_search_tsv_idx
+            ON code_chunks USING gin (search_tsv);
         """)
         cur.execute("""
             CREATE TABLE IF NOT EXISTS code_edges (
@@ -674,7 +833,16 @@ def ingest(force: bool = False, repo_path: Path | None = None) -> dict:
                     )
                     row = cur.fetchone()
                     if row:
-                        cur.execute("UPDATE code_chunks SET repo_commit = %s WHERE id = %s", (commit, row[0]))
+                        tsv_text = _chunk_search_text(
+                            chunk_text, c['symbol'], c['parent_symbol'], rel_path
+                        )
+                        cur.execute(
+                            "UPDATE code_chunks "
+                            "SET repo_commit = %s, "
+                            "search_tsv = COALESCE(search_tsv, to_tsvector('simple', %s)) "
+                            "WHERE id = %s",
+                            (commit, tsv_text, row[0]),
+                        )
                         chunk_records.append((row[0], c['symbol']))
                         continue
                         
@@ -686,10 +854,13 @@ def ingest(force: bool = False, repo_path: Path | None = None) -> dict:
                         sys.stderr.flush()
                         raise
                     
+                    tsv_text = _chunk_search_text(
+                        chunk_text, c['symbol'], c['parent_symbol'], rel_path
+                    )
                     cur.execute(
-                        "INSERT INTO code_chunks (repo, path, lang, symbol, parent_symbol, start_line, end_line, chunk, chunk_hash, repo_commit, embedding) "
-                        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id",
-                        (repo_name, rel_path, lang, c['symbol'], c['parent_symbol'], c['start_line'], c['end_line'], chunk_text, chunk_sha, commit, str(emb))
+                        "INSERT INTO code_chunks (repo, path, lang, symbol, parent_symbol, start_line, end_line, chunk, chunk_hash, repo_commit, embedding, search_tsv) "
+                        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, to_tsvector('simple', %s)) RETURNING id",
+                        (repo_name, rel_path, lang, c['symbol'], c['parent_symbol'], c['start_line'], c['end_line'], chunk_text, chunk_sha, commit, str(emb), tsv_text)
                     )
                     chunk_id = cur.fetchone()[0]
                     chunk_records.append((chunk_id, c['symbol']))
@@ -915,6 +1086,195 @@ def cmd_reindex(args):
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
 
+def _expand_graph(cur, results: list[tuple]) -> list[tuple]:
+    if not results:
+        return results
+    hit_ids = [r[0] for r in results]
+    # Fetch 1-hop callers
+    cur.execute("""
+        SELECT cc.id, cc.path, cc.start_line, cc.end_line, cc.symbol, cc.chunk, cc.repo
+        FROM code_edges ce
+        JOIN code_chunks cc ON ce.caller_id = cc.id
+        WHERE ce.resolved_id = ANY(%s)
+    """, (hit_ids,))
+    callers = cur.fetchall()
+
+    # Fetch 1-hop callees
+    cur.execute("""
+        SELECT cc.id, cc.path, cc.start_line, cc.end_line, cc.symbol, cc.chunk, cc.repo
+        FROM code_edges ce
+        JOIN code_chunks cc ON ce.resolved_id = cc.id
+        WHERE ce.caller_id = ANY(%s)
+    """, (hit_ids,))
+    callees = cur.fetchall()
+
+    all_res = {r[0]: r for r in results}
+    for r in callers + callees:
+        if r[0] not in all_res:
+            all_res[r[0]] = r
+    return list(all_res.values())
+
+
+def search_chunks_lexical(
+    query: str,
+    k: int,
+    repo: str | None = None,
+    all_repos: bool = False,
+    path_prefix: str | None = None,
+) -> list[dict]:
+    """Lexical FTS leg over ``code_chunks.search_tsv`` (Postgres ``simple`` config).
+
+    Uses identifier-expanded OR tokens via ``to_tsquery('simple', %s)`` and ranks
+    with ``ts_rank_cd``. Returns dicts matching ``search_chunks()`` shape with
+    ``distance=None`` and ``lex_score`` set to the raw rank score.
+    """
+    tsquery_str = _build_lexical_tsquery(query)
+    if not tsquery_str:
+        return []
+
+    load_env()
+    dsn = os.environ.get("POSTGRES_DSN")
+    if not dsn:
+        raise RuntimeError("POSTGRES_DSN not set")
+
+    _, where_params = _build_where_clause(repo, all_repos, path_prefix)
+    extra_clauses: list[str] = ["search_tsv @@ q.tsq"]
+    if not all_repos:
+        extra_clauses.append("repo = %s")
+    if path_prefix:
+        extra_clauses.append("path LIKE %s")
+    where_sql = "WHERE " + " AND ".join(extra_clauses)
+    # Placeholder order matches SQL text: CTE tsquery first, then WHERE filters, then LIMIT.
+    params = [tsquery_str, *where_params, k]
+
+    with psycopg.connect(dsn) as conn:
+        with conn.cursor() as cur:
+            cur.execute(f"""
+                WITH q AS (
+                    SELECT to_tsquery('simple', %s) AS tsq
+                )
+                SELECT id, path, start_line, end_line, symbol, chunk, repo,
+                       ts_rank_cd(search_tsv, q.tsq) AS lex_score
+                FROM code_chunks, q
+                {where_sql}
+                ORDER BY lex_score DESC, id ASC
+                LIMIT %s
+            """, params)
+            results = cur.fetchall()
+
+    out = []
+    for r in results:
+        repo_val = r[6] if len(r) > 6 else None
+        lex_score = r[7] if len(r) > 7 else None
+        out.append({
+            "id": r[0], "path": r[1], "start_line": r[2], "end_line": r[3],
+            "symbol": r[4], "chunk": r[5], "repo": repo_val,
+            "distance": None, "lex_score": lex_score,
+        })
+    return out
+
+
+def search_chunks_hybrid(
+    query: str,
+    k: int,
+    repo: str | None = None,
+    all_repos: bool = False,
+    path_prefix: str | None = None,
+    rrf_k: int = RRF_K,
+    candidates: int = HYBRID_CANDIDATES,
+) -> list[dict]:
+    """Hybrid dense + lexical retrieval fused with RRF (``k=60``) over top-50 of each leg."""
+    top_n = max(candidates, k)
+    dense_hits = search_chunks(
+        query=query, k=top_n, repo=repo, all_repos=all_repos,
+        path_prefix=path_prefix, graph=False, mode="dense",
+    )
+    lexical_hits = search_chunks_lexical(
+        query=query, k=top_n, repo=repo, all_repos=all_repos,
+        path_prefix=path_prefix,
+    )
+    return rrf_fuse([dense_hits, lexical_hits], k=rrf_k, limit=k)
+
+
+def search_chunks(
+    query: str,
+    k: int,
+    repo: str | None = None,
+    all_repos: bool = False,
+    path_prefix: str | None = None,
+    graph: bool = False,
+    mode: str = "dense",
+) -> list[dict]:
+    """Same embed + pgvector query cmd_search runs today. Returns ranked hits as
+    [{"id", "repo", "path", "start_line", "end_line", "symbol", "chunk", "distance"}, ...]
+    in the exact order cmd_search would print them today, including --graph's 1-hop
+    expansion (callers+callees) appended after the direct hits, same as today.
+    `distance` is the raw pgvector cosine distance (the <=> operator's value for that
+    row: 0.0 = identical, 2.0 = opposite). `repo` here means "scope to this one repo
+    name" (mirrors cmd_search's non-all_repos path); pass all_repos=True to search
+    every repo instead (mirrors cmd_search's --all-repos). `path_prefix` mirrors
+    cmd_search's args.repo (the path-prefix LIKE filter it currently applies) — keep
+    the parameter name path_prefix here, do not reuse `repo` for two different
+    meanings inside this new function's own signature. `mode` selects the retrieval
+    strategy: ``"dense"`` (default, flag-gated pending live eval), ``"lexical"``, or
+    ``"hybrid"`` (RRF k=60 over top-50 dense + lexical)."""
+    if mode == "lexical":
+        return search_chunks_lexical(
+            query=query, k=k, repo=repo, all_repos=all_repos, path_prefix=path_prefix
+        )
+    if mode == "hybrid":
+        return search_chunks_hybrid(
+            query=query, k=k, repo=repo, all_repos=all_repos, path_prefix=path_prefix
+        )
+    if mode != "dense":
+        raise ValueError(
+            f"Unknown search mode: {mode!r} (expected 'dense', 'lexical', or 'hybrid')"
+        )
+
+    load_env()
+    dsn = os.environ.get("POSTGRES_DSN")
+    if not dsn:
+        raise RuntimeError("POSTGRES_DSN not set")
+
+    model = get_model()
+    q_emb = model.embed([query], prefix="query: ")[0].tolist()
+
+    with psycopg.connect(dsn) as conn:
+        with conn.cursor() as cur:
+            # Placeholder order must match the SQL TEXT below, not the order
+            # these filters happen to be built in: the SELECT's distance
+            # placeholder appears before the WHERE clause's, so str(q_emb)
+            # goes first in `params` regardless of which branch runs.
+            where_clause, where_params = _build_where_clause(repo, all_repos, path_prefix)
+            params = [str(q_emb), *where_params, k]
+
+            cur.execute(f"""
+                SELECT id, path, start_line, end_line, symbol, chunk, repo,
+                       embedding <=> %s::vector AS distance
+                FROM code_chunks
+                {where_clause}
+                ORDER BY distance
+                LIMIT %s
+            """, params)
+
+            results = cur.fetchall()
+
+            if graph and results:
+                results = _expand_graph(cur, results)
+
+    out = []
+    for r in results:
+        # direct hits have 8 cols (with distance); graph-expanded rows have 7;
+        # test stubs may return shorter tuples — guard defensively.
+        repo_val = r[6] if len(r) > 6 else None
+        distance = r[7] if len(r) > 7 else None
+        out.append({
+            "id": r[0], "path": r[1], "start_line": r[2], "end_line": r[3],
+            "symbol": r[4], "chunk": r[5], "repo": repo_val, "distance": distance,
+        })
+    return out
+
+
 def cmd_search(args, repo: str | None = None):
     load_env()
     all_repos = getattr(args, "all_repos", False)
@@ -929,82 +1289,36 @@ def cmd_search(args, repo: str | None = None):
     else:
         repo_name = None
         commit = None
-    
+
     dsn = os.environ.get("POSTGRES_DSN")
     if not dsn:
         print("Error: POSTGRES_DSN not set.", file=sys.stderr)
         sys.exit(1)
-        
-    query = args.query
-    k = args.k
-    
-    model = get_model()
-    q_emb = model.embed([query], prefix="query: ")[0].tolist()
-    
-    with psycopg.connect(dsn) as conn:
-        with conn.cursor() as cur:
-            if not all_repos:
+
+    # Stale-index warning (CLI concern — stays here, not in search_chunks)
+    if not all_repos:
+        with psycopg.connect(dsn) as conn:
+            with conn.cursor() as cur:
                 cur.execute("SELECT repo_commit FROM code_chunks WHERE repo = %s LIMIT 1", (repo_name,))
                 row = cur.fetchone()
                 if row and commit and row[0] != commit:
                     print(f"Warning: code index is stale. Index commit: {row[0]}, Current commit: {commit}", file=sys.stderr)
-                
-            if all_repos:
-                if args.repo:
-                    where_clause = "WHERE path LIKE %s"
-                    params = [f"{args.repo}%", str(q_emb), k]
-                else:
-                    where_clause = ""
-                    params = [str(q_emb), k]
-            else:
-                where_clause = "WHERE repo = %s"
-                params = [repo_name]
-                if args.repo:
-                    where_clause += " AND path LIKE %s"
-                    params.append(f"{args.repo}%")
-                params.extend([str(q_emb), k])
-                
-            cur.execute(f"""
-                SELECT id, path, start_line, end_line, symbol, chunk, repo 
-                FROM code_chunks 
-                {where_clause}
-                ORDER BY embedding <=> %s::vector 
-                LIMIT %s
-            """, params)
-            
-            results = cur.fetchall()
-            
-            if args.graph and results:
-                hit_ids = [r[0] for r in results]
-                # Fetch 1-hop callers
-                cur.execute("""
-                    SELECT cc.id, cc.path, cc.start_line, cc.end_line, cc.symbol, cc.chunk, cc.repo
-                    FROM code_edges ce
-                    JOIN code_chunks cc ON ce.caller_id = cc.id
-                    WHERE ce.resolved_id = ANY(%s)
-                """, (hit_ids,))
-                callers = cur.fetchall()
-                
-                # Fetch 1-hop callees
-                cur.execute("""
-                    SELECT cc.id, cc.path, cc.start_line, cc.end_line, cc.symbol, cc.chunk, cc.repo
-                    FROM code_edges ce
-                    JOIN code_chunks cc ON ce.resolved_id = cc.id
-                    WHERE ce.caller_id = ANY(%s)
-                """, (hit_ids,))
-                callees = cur.fetchall()
-                
-                all_res = {r[0]: r for r in results}
-                for r in callers + callees:
-                    if r[0] not in all_res:
-                        all_res[r[0]] = r
-                results = list(all_res.values())
-            
+
+    hits = search_chunks(
+        query=args.query,
+        k=args.k,
+        repo=repo_name if not all_repos else None,
+        all_repos=all_repos,
+        path_prefix=args.repo,
+        graph=args.graph,
+        mode=getattr(args, "mode", "dense"),
+    )
+
     out = []
     total_chars = 0
-    for r in results:
-        path, start_line, end_line, symbol, chunk = r[1], r[2], r[3], r[4], r[5]
-        repo_col = r[6] if len(r) > 6 else (repo_name or "")
+    for h in hits:
+        path, start_line, end_line, symbol, chunk = h["path"], h["start_line"], h["end_line"], h["symbol"], h["chunk"]
+        repo_col = h["repo"]
         s = symbol if symbol else "unknown"
         if all_repos:
             prefix = f"[{repo_col}] {path}:{start_line}-{end_line} [{s}]"
@@ -1015,7 +1329,7 @@ def cmd_search(args, repo: str | None = None):
             break
         out.append(item)
         total_chars += len(item)
-        
+
     print("\n---\n".join(out))
 
 def main():
@@ -1032,6 +1346,7 @@ def main():
     p_search.add_argument("--graph", action="store_true")
     p_search.add_argument("--repo")
     p_search.add_argument("--all-repos", action="store_true")
+    p_search.add_argument("--mode", choices=("dense", "lexical", "hybrid"), default="dense")
     
     p_chunk = subparsers.add_parser("chunk-files")
     p_chunk.add_argument("paths", nargs="*", type=reject_flag_like)

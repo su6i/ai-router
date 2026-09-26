@@ -1,0 +1,10 @@
+{"id": "sym-001", "repo": "ai-router", "category": "symbol", "query_lang": "en", "query": "compute_token_cost function in delegate", "expected": [{"path": "src/delegate.py", "start": 221, "end": 242}]}
+{"id": "sym-002", "repo": "ai-router", "category": "symbol", "query_lang": "en", "query": "get_repo_roots configured repo roots loader", "expected": [{"path": "src/code_index.py", "start": 97, "end": 116}]}
+{"id": "sym-003", "repo": "ai-router", "category": "symbol", "query_lang": "en", "query": "chunk_generic fallback chunking for non tree-sitter code", "expected": [{"path": "src/code_index.py", "start": 254, "end": 285}]}
+{"id": "beh-001", "repo": "ai-router", "category": "behavior", "query_lang": "en", "query": "check spend caps and daily token budget before calling models", "expected": [{"path": "src/delegate.py", "start": 843, "end": 1065}]}
+{"id": "beh-002", "repo": "ai-router", "category": "behavior", "query_lang": "en", "query": "extract function and class calls using AST visitor in python", "expected": [{"path": "src/code_index.py", "start": 342, "end": 380}]}
+{"id": "beh-003", "repo": "ai-router", "category": "behavior", "query_lang": "en", "query": "parse worker response sentinel lines FILE PATCH and SUMMARY blocks", "expected": [{"path": "src/delegate.py", "start": 1786, "end": 1851}]}
+{"id": "use-001", "repo": "ai-router", "category": "usage", "query_lang": "en", "query": "resolve model alias to canonical provider spec name", "expected": [{"path": "src/delegate.py", "start": 731, "end": 756}]}
+{"id": "use-002", "repo": "ai-router", "category": "usage", "query_lang": "en", "query": "repo status check for diverged chunks and files count", "expected": [{"path": "src/code_index.py", "start": 428, "end": 455}]}
+{"id": "neg-001", "repo": "ai-router", "category": "negative", "query_lang": "en", "query": "Kubernetes pod autoscaling horizontal controller configuration", "expected": []}
+{"id": "neg-002", "repo": "ai-router", "category": "negative", "query_lang": "en", "query": "React Redux store configureStore middleware setup", "expected": []}

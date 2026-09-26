@@ -405,3 +405,98 @@ Category A above). Per-repo file coverage against `git ls-files`:
 `agent-constitution` 31/31, `Arix` 196/201 and `research_toolkit` 78/90
 (both Category A — see the audit-method paragraph above). No repo in the
 sweep has an unexplained gap.
+
+## Evaluation (T-994)
+
+Every change to retrieval before this was judged by spot-checking a handful
+of queries by hand (see "Retrieval quality spot-checks" above). `src/code_eval.py`
+replaces that with a deterministic, offline harness — one pgvector query per
+golden line, no LLM call, no network — so a retrieval change is judged
+against a fixed answer key instead of a few examples chosen on the day.
+
+**Golden set.** `<vault>/data/evals/code_rag/golden.jsonl` (120 lines, one
+JSON object per line): `{"id", "repo", "repo_commit", "category", "query_lang",
+"query", "expected": [{"path", "start", "end"}]}`. `category` is one of
+`symbol` (35%, 42 queries — the identifier is the obvious answer), `behavior`
+(35%, 42 — a conceptual "what does this do" question, deliberately never
+naming the target identifier), `usage` (15%, 18 — "where is X called"),
+`negative` (15%, 18 — a plausible capability genuinely absent from that repo;
+`expected` is always `[]`). 12 of the 42 `behavior` queries are phrased in
+Persian or French (the embedder is multilingual and the owner queries this
+tool in Persian). Spans cover `ai-router`, `amir-cli`, `Arix`, `portfolio`
+(chosen for `.py`/`.sh`/`.ts`/`.tsx`/`.js` coverage) and are validated against
+each repo's file on disk at the recorded `repo_commit`. This file lives only
+in the vault, never in this repo — it names paths inside private repos.
+
+**Metrics.** For every non-negative query, `search_chunks()` (the same
+function `code_lookup`/`cmd_search` calls) is queried, scoped to that
+entry's `repo`, and the top `max(k, 10)` hits are checked against `expected`.
+A **hit** at rank *r* is a retrieved chunk with the *same path* as some gold
+span and at least 1 line of overlap (`max(hit.start, exp.start) <=
+min(hit.end, exp.end)`). From that: **Recall@1/5/10** (fraction of queries
+with a hit at rank <= 1/5/10) and **MRR@10** (mean of `1/rank of first hit`,
+0 if none in the top 10), plus **mean line-IoU** of the top-1 hit against its
+best-matching gold span (0 if the top-1 doesn't overlap any gold span).
+`negative` queries have no gold span, so recall/MRR are undefined for them;
+instead the harness reports the **top-1 similarity distribution**
+(`1 - distance`, min/max/mean/median) — a dense-only retriever always returns
+something, so this distribution is the honest signal for "how confidently
+would it hallucinate a hit here". Every bucket is reported **overall**, **by
+category**, and **by repo**.
+
+**Running it.**
+```
+r eval code                              # --variant dense, default golden set, prints the summary table
+r eval code --variant lexical            # Postgres FTS (simple config, identifier-expanded tsvector)
+r eval code --variant hybrid             # RRF k=60 over top-50 dense + top-50 lexical
+r eval code --validate-only              # checks every golden span against disk, no retrieval
+uv run --directory /Users/su6i/@-github/ai-router python -m src.code_eval --variant dense
+```
+Output JSON: `<vault>/data/evals/code_rag/<YYYY-MM-DD>-<ai-router short sha>-<variant>.json`.
+`--variant` is a name→function table (`VARIANTS` in `code_eval.py`) supporting
+`dense`, `lexical`, and `hybrid`.
+
+**Phase 2: Hybrid lexical + dense (RRF, flag-gated).**
+No new dependencies are added — the lexical leg uses Postgres built-in
+full-text search:
+- `expand_identifiers()` splits `camelCase`, `PascalCase`, acronym boundaries,
+  `snake_case`, `kebab-case`, and dotted/colon/slash paths while keeping the
+  original tokens.
+- `code_chunks.search_tsv` (`tsvector`, `simple` config) is populated on insert
+  (and backfilled via `COALESCE` on reindex when `NULL`) and indexed with a GIN
+  index (`code_chunks_search_tsv_idx`). Migration in `init_db()` is idempotent
+  (`ADD COLUMN IF NOT EXISTS` / `CREATE INDEX IF NOT EXISTS`).
+- `search_chunks_lexical()` converts the query via safe OR-joined
+  `to_tsquery('simple', %s)` tokens and ranks by `ts_rank_cd`.
+- `search_chunks_hybrid()` fuses the top-50 dense and top-50 lexical hits with
+  Reciprocal Rank Fusion (`rrf_fuse`, `k=60`, deterministic tie-breaking).
+- **Default stays `dense` (flag-gated)** via `search_chunks(..., mode="dense")`
+  and `r code --mode dense|lexical|hybrid` until live evaluation against the
+  120-query golden set confirms overall Recall@10 ≥ baseline (`0.6275`) **and**
+  `symbol` Recall@10 improves (`> 0.8571`).
+
+**Refactor this required.** `cmd_search()` used to embed the query, run the
+pgvector search, and print the formatted result all in one function.
+Retrieval is now the standalone `search_chunks(query, k, repo, all_repos,
+path_prefix, graph) -> list[dict]` (ranked `{path, start_line, end_line,
+symbol, chunk, repo, distance}`), and `cmd_search()` calls it and does only
+the pre-existing formatting/printing — `code_lookup`'s output is unchanged.
+
+**Baseline (`--variant dense`, live index, 2026-09-26, ai-router `472371a`):**
+
+| Bucket | Queries | Recall@1 | Recall@5 | Recall@10 | MRR@10 | Line-IoU |
+| --- | --- | --- | --- | --- | --- | --- |
+| overall | 102 | 0.3725 | 0.5882 | 0.6275 | 0.4644 | 0.2327 |
+| symbol | 42 | 0.6905 | 0.8571 | 0.8571 | 0.7579 | 0.4567 |
+| behavior | 42 | 0.1667 | 0.3333 | 0.3810 | 0.2457 | 0.0948 |
+| usage | 18 | 0.1111 | 0.5556 | 0.6667 | 0.2898 | 0.0321 |
+
+`negative` (18 queries, top-1 similarity): min 0.0000, max 0.8636, mean
+0.6095, median 0.8382 — a dense-only retriever routinely returns a
+fairly-similar chunk even for queries about capabilities the repo does not
+have at all, which is exactly the failure mode a lexical/hybrid leg (Phase 2)
+and a reranker (Phase 3) are meant to catch. `symbol` retrieves far better
+than `behavior`/`usage`, the expected shape for a dense-only retriever with
+no lexical leg — this is the number Phase 2's hybrid/RRF change is gated
+against (WO wo-ai-router-0069: becomes default only if overall Recall@10 and
+symbol-category Recall@10 both improve on it).

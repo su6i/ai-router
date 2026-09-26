@@ -80,6 +80,18 @@ r() {
     return "$?"
   fi
 
+  if [ "$1" = "eval" ]; then
+    shift
+    if [ "$1" = "code" ]; then
+      shift
+      _r_heavy src.code_eval "$@"
+    else
+      echo 'usage: r eval code [--variant dense|lexical|hybrid] [--golden PATH] [--validate-only]' >&2
+      return 2
+    fi
+    return "$?"
+  fi
+
   if [ "$1" = "cost" ]; then
     shift
     "$py" "$repo/src/delegate.py" --cost "$@"
