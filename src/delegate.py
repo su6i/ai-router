@@ -3104,12 +3104,23 @@ def agent_delegate(task: str, runner: str = "agy", model: str | None = None, wor
 
 
 
-def send_to_owner(files: list[str], title: str) -> str:
+_SEND_TO_OWNER_BOTS = {
+    "ai-router": "AI_ROUTER_BOT_TOKEN",
+    "su6i-yar": "SU6I_YAR_BOT_TOKEN",
+}
+
+
+def send_to_owner(files: list[str], title: str, bot: str = "ai-router") -> str:
     """Send files to the owner's Telegram as documents."""
-    token = os.environ.get("AI_ROUTER_BOT_TOKEN")
+    token_env = _SEND_TO_OWNER_BOTS.get(bot)
+    if not token_env:
+        valid = ", ".join(_SEND_TO_OWNER_BOTS)
+        raise ValueError(f"Unknown bot {bot!r}; valid choices are: {valid}")
+
+    token = os.environ.get(token_env)
     chat_id = os.environ.get("TELEGRAM_OWNER_CHAT_ID")
     if not token or not chat_id:
-        raise ValueError("AI_ROUTER_BOT_TOKEN or TELEGRAM_OWNER_CHAT_ID not in env")
+        raise ValueError(f"{token_env} or TELEGRAM_OWNER_CHAT_ID not in env")
 
     if not files:
         raise ValueError("No files provided")

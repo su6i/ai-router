@@ -88,7 +88,7 @@ def isolate_pg_schema():
         m.setenv("POSTGRES_DSN", test_dsn)
         yield
 
-_LIVE_CREDENTIALS = ("AI_ROUTER_BOT_TOKEN", "TELEGRAM_OWNER_CHAT_ID")
+_LIVE_CREDENTIALS = ("AI_ROUTER_BOT_TOKEN", "SU6I_YAR_BOT_TOKEN", "TELEGRAM_OWNER_CHAT_ID")
 
 
 @pytest.fixture(autouse=True)

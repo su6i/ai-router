@@ -334,6 +334,12 @@ TOOLS = [
                 "title": {
                     "type": "string",
                     "description": "Short title or caption for the files."
+                },
+                "bot": {
+                    "type": "string",
+                    "enum": ["ai-router", "su6i-yar"],
+                    "default": "ai-router",
+                    "description": "Telegram bot to send from ('ai-router' uses AI_ROUTER_BOT_TOKEN, 'su6i-yar' uses SU6I_YAR_BOT_TOKEN)."
                 }
             },
             "required": ["files", "title"]
@@ -592,9 +598,12 @@ def handle_send_to_owner(args: dict) -> dict:
     if not files or not isinstance(files, list) or not all(isinstance(f, str) for f in files):
         raise ValueError("'files' is required and must be a non-empty list of strings")
     title = args.get("title", "")
+    bot = args.get("bot", "ai-router")
+    if not isinstance(bot, str):
+        raise ValueError("'bot' must be a string (valid choices: ai-router, su6i-yar)")
     
     try:
-        res = d.send_to_owner(files, title)
+        res = d.send_to_owner(files, title, bot=bot)
     except Exception as e:
         raise ValueError(str(e)) from e
         

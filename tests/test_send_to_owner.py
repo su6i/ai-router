@@ -138,3 +138,131 @@ def test_send_to_owner_audit_fail_open(monkeypatch, tmp_path):
 
     res = d.send_to_owner([str(dummy_file)], "Test Doc")
     assert res == "message_id=999"
+
+
+def test_send_to_owner_default_bot_uses_ai_router_token(monkeypatch, tmp_path):
+    monkeypatch.setattr(d, "AUDIT", tmp_path / "audit.log")
+    monkeypatch.setenv("AI_ROUTER_BOT_TOKEN", "router_token_123")
+    monkeypatch.setenv("SU6I_YAR_BOT_TOKEN", "yar_token_456")
+    monkeypatch.setenv("TELEGRAM_OWNER_CHAT_ID", "123456")
+
+    dummy_file = tmp_path / "test.md"
+    dummy_file.write_text("Hello")
+
+    mock_post = MagicMock()
+    mock_post.return_value.status_code = 200
+    mock_post.return_value.json.return_value = {"ok": True, "result": {"message_id": 11}}
+    monkeypatch.setattr("httpx.Client.post", mock_post)
+
+    res = d.send_to_owner([str(dummy_file)], "Default Bot")
+    assert res == "message_id=11"
+    called_url = mock_post.call_args[0][0]
+    assert "botrouter_token_123/sendDocument" in called_url
+    assert "yar_token_456" not in called_url
+
+
+def test_send_to_owner_su6i_yar_bot_uses_su6i_yar_token(monkeypatch, tmp_path):
+    monkeypatch.setattr(d, "AUDIT", tmp_path / "audit.log")
+    monkeypatch.setenv("AI_ROUTER_BOT_TOKEN", "router_token_123")
+    monkeypatch.setenv("SU6I_YAR_BOT_TOKEN", "yar_token_456")
+    monkeypatch.setenv("TELEGRAM_OWNER_CHAT_ID", "123456")
+
+    dummy_file = tmp_path / "test.md"
+    dummy_file.write_text("Hello")
+
+    mock_post = MagicMock()
+    mock_post.return_value.status_code = 200
+    mock_post.return_value.json.return_value = {"ok": True, "result": {"message_id": 22}}
+    monkeypatch.setattr("httpx.Client.post", mock_post)
+
+    res = d.send_to_owner([str(dummy_file)], "Yar Bot", bot="su6i-yar")
+    assert res == "message_id=22"
+    called_url = mock_post.call_args[0][0]
+    assert "botyar_token_456/sendDocument" in called_url
+    assert "router_token_123" not in called_url
+
+
+def test_send_to_owner_su6i_yar_missing_token(monkeypatch, tmp_path):
+    monkeypatch.setattr(d, "AUDIT", tmp_path / "audit.log")
+    monkeypatch.setenv("AI_ROUTER_BOT_TOKEN", "router_token_123")
+    monkeypatch.delenv("SU6I_YAR_BOT_TOKEN", raising=False)
+    monkeypatch.setenv("TELEGRAM_OWNER_CHAT_ID", "123456")
+
+    dummy_file = tmp_path / "test.md"
+    dummy_file.write_text("Hello")
+
+    with pytest.raises(ValueError, match="SU6I_YAR_BOT_TOKEN or TELEGRAM_OWNER_CHAT_ID not in env"):
+        d.send_to_owner([str(dummy_file)], "Yar Bot", bot="su6i-yar")
+
+
+def test_send_to_owner_invalid_bot(monkeypatch, tmp_path):
+    monkeypatch.setattr(d, "AUDIT", tmp_path / "audit.log")
+    monkeypatch.setenv("AI_ROUTER_BOT_TOKEN", "router_token_123")
+    monkeypatch.setenv("SU6I_YAR_BOT_TOKEN", "yar_token_456")
+    monkeypatch.setenv("TELEGRAM_OWNER_CHAT_ID", "123456")
+
+    dummy_file = tmp_path / "test.md"
+    dummy_file.write_text("Hello")
+
+    with pytest.raises(ValueError, match=r"Unknown bot 'other'.*ai-router.*su6i-yar"):
+        d.send_to_owner([str(dummy_file)], "Bad Bot", bot="other")
+
+
+def test_send_to_owner_su6i_yar_redacts_token_on_error(monkeypatch, tmp_path):
+    monkeypatch.setattr(d, "AUDIT", tmp_path / "audit.log")
+    monkeypatch.setenv("SU6I_YAR_BOT_TOKEN", "super_secret_yar_tok")
+    monkeypatch.setenv("TELEGRAM_OWNER_CHAT_ID", "123456")
+
+    dummy_file = tmp_path / "test.md"
+    dummy_file.write_text("Hello")
+
+    mock_post = MagicMock()
+    mock_post.side_effect = httpx.HTTPError("failed for botsuper_secret_yar_tok/sendDocument")
+    monkeypatch.setattr("httpx.Client.post", mock_post)
+
+    with pytest.raises(RuntimeError) as exc_info:
+        d.send_to_owner([str(dummy_file)], "Err", bot="su6i-yar")
+    assert "super_secret_yar_tok" not in str(exc_info.value)
+    assert "<redacted>" in str(exc_info.value)
+
+
+def test_mcp_send_to_owner_schema_and_handler(monkeypatch, tmp_path):
+    mcp_dir = str(Path(__file__).resolve().parent.parent / "mcp")
+    if mcp_dir not in sys.path:
+        sys.path.insert(0, mcp_dir)
+    import server as mcp_server
+
+    tool = next(t for t in mcp_server.TOOLS if t["name"] == "send_to_owner")
+    bot_prop = tool["inputSchema"]["properties"]["bot"]
+    assert bot_prop["enum"] == ["ai-router", "su6i-yar"]
+    assert bot_prop["default"] == "ai-router"
+    assert "bot" not in tool["inputSchema"]["required"]
+
+    monkeypatch.setattr(d, "AUDIT", tmp_path / "audit.log")
+    monkeypatch.setenv("AI_ROUTER_BOT_TOKEN", "router_tok")
+    monkeypatch.setenv("SU6I_YAR_BOT_TOKEN", "yar_tok")
+    monkeypatch.setenv("TELEGRAM_OWNER_CHAT_ID", "123456")
+
+    dummy_file = tmp_path / "test.md"
+    dummy_file.write_text("Hello")
+
+    mock_post = MagicMock()
+    mock_post.return_value.status_code = 200
+    mock_post.return_value.json.return_value = {"ok": True, "result": {"message_id": 77}}
+    monkeypatch.setattr("httpx.Client.post", mock_post)
+
+    res_default = mcp_server.handle_send_to_owner({"files": [str(dummy_file)], "title": "T"})
+    assert res_default["content"][0]["text"] == "message_id=77"
+    assert "botrouter_tok/sendDocument" in mock_post.call_args[0][0]
+
+    res_yar = mcp_server.handle_send_to_owner(
+        {"files": [str(dummy_file)], "title": "T", "bot": "su6i-yar"}
+    )
+    assert res_yar["content"][0]["text"] == "message_id=77"
+    assert "botyar_tok/sendDocument" in mock_post.call_args[0][0]
+
+    with pytest.raises(ValueError, match=r"Unknown bot 'nope'.*ai-router.*su6i-yar"):
+        mcp_server.handle_send_to_owner({"files": [str(dummy_file)], "title": "T", "bot": "nope"})
+
+    with pytest.raises(ValueError, match="'bot' must be a string"):
+        mcp_server.handle_send_to_owner({"files": [str(dummy_file)], "title": "T", "bot": 123})
