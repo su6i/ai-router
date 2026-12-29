@@ -341,6 +341,30 @@ MODELS = {
     # and passing it separately is not merely redundant — for the Claude models
     # agy hard-errors with `--effort is not supported for model "..."`. One
     # uniform rule (full id, no --effort) is what actually works for all 11.
+    "gemini-4-neon-high": {"api": "gemini-4-neon-high", "effort": None, "provider": "agy_cli", "url": "", "cin": 0.0, "cout": 0.0, "key": "", "quota_channel": "google-ai-pro-gemini"},
+    "gemini-4-neon-xhigh": {"api": "gemini-4-neon-xhigh", "effort": None, "provider": "agy_cli", "url": "", "cin": 0.0, "cout": 0.0, "key": "", "quota_channel": "google-ai-pro-gemini"},
+    "gemini-4-neon-medium": {"api": "gemini-4-neon-medium", "effort": None, "provider": "agy_cli", "url": "", "cin": 0.0, "cout": 0.0, "key": "", "quota_channel": "google-ai-pro-gemini"},
+    "gemini-4-neon-low": {"api": "gemini-4-neon-low", "effort": None, "provider": "agy_cli", "url": "", "cin": 0.0, "cout": 0.0, "key": "", "quota_channel": "google-ai-pro-gemini"},
+    "gemini-4-carbon-high": {"api": "gemini-4-carbon-high", "effort": None, "provider": "agy_cli", "url": "", "cin": 0.0, "cout": 0.0, "key": "", "quota_channel": "google-ai-pro-gemini"},
+    "gemini-4-carbon-medium": {"api": "gemini-4-carbon-medium", "effort": None, "provider": "agy_cli", "url": "", "cin": 0.0, "cout": 0.0, "key": "", "quota_channel": "google-ai-pro-gemini"},
+    "gemini-4-carbon-low": {"api": "gemini-4-carbon-low", "effort": None, "provider": "agy_cli", "url": "", "cin": 0.0, "cout": 0.0, "key": "", "quota_channel": "google-ai-pro-gemini"},
+    "gemini-helium-high": {"api": "gemini-helium-high", "effort": None, "provider": "agy_cli", "url": "", "cin": 0.0, "cout": 0.0, "key": "", "quota_channel": "google-ai-pro-gemini"},
+    "gemini-helium-xhigh": {"api": "gemini-helium-xhigh", "effort": None, "provider": "agy_cli", "url": "", "cin": 0.0, "cout": 0.0, "key": "", "quota_channel": "google-ai-pro-gemini"},
+    "gemini-helium-medium": {"api": "gemini-helium-medium", "effort": None, "provider": "agy_cli", "url": "", "cin": 0.0, "cout": 0.0, "key": "", "quota_channel": "google-ai-pro-gemini"},
+    "gemini-helium-low": {"api": "gemini-helium-low", "effort": None, "provider": "agy_cli", "url": "", "cin": 0.0, "cout": 0.0, "key": "", "quota_channel": "google-ai-pro-gemini"},
+    "gemini-4-hydrogen-high": {"api": "gemini-4-hydrogen-high", "effort": None, "provider": "agy_cli", "url": "", "cin": 0.0, "cout": 0.0, "key": "", "quota_channel": "google-ai-pro-gemini"},
+    "gemini-4-hydrogen-xhigh": {"api": "gemini-4-hydrogen-xhigh", "effort": None, "provider": "agy_cli", "url": "", "cin": 0.0, "cout": 0.0, "key": "", "quota_channel": "google-ai-pro-gemini"},
+    "gemini-4-hydrogen-medium": {"api": "gemini-4-hydrogen-medium", "effort": None, "provider": "agy_cli", "url": "", "cin": 0.0, "cout": 0.0, "key": "", "quota_channel": "google-ai-pro-gemini"},
+    "gemini-4-hydrogen-low": {"api": "gemini-4-hydrogen-low", "effort": None, "provider": "agy_cli", "url": "", "cin": 0.0, "cout": 0.0, "key": "", "quota_channel": "google-ai-pro-gemini"},
+    "gemini-pro-orchestrator-neon": {"api": "gemini-pro-orchestrator-neon", "effort": None, "provider": "agy_cli", "url": "", "cin": 0.0, "cout": 0.0, "key": "", "quota_channel": "google-ai-pro-gemini"},
+    "gemini-pro-orchestrator": {"api": "gemini-pro-orchestrator", "effort": None, "provider": "agy_cli", "url": "", "cin": 0.0, "cout": 0.0, "key": "", "quota_channel": "google-ai-pro-gemini"},
+    "claude-sonnet-5-5-low": {"api": "claude-sonnet-5-5-low", "effort": None, "provider": "agy_cli", "url": "", "cin": 0.0, "cout": 0.0, "key": "", "quota_channel": "google-ai-pro-claude"},
+    "claude-sonnet-5-5-medium": {"api": "claude-sonnet-5-5-medium", "effort": None, "provider": "agy_cli", "url": "", "cin": 0.0, "cout": 0.0, "key": "", "quota_channel": "google-ai-pro-claude"},
+    "claude-sonnet-5-5-high": {"api": "claude-sonnet-5-5-high", "effort": None, "provider": "agy_cli", "url": "", "cin": 0.0, "cout": 0.0, "key": "", "quota_channel": "google-ai-pro-claude"},
+    "claude-opus-5-5-low": {"api": "claude-opus-5-5-low", "effort": None, "provider": "agy_cli", "url": "", "cin": 0.0, "cout": 0.0, "key": "", "quota_channel": "google-ai-pro-claude"},
+    "claude-opus-5-5-medium": {"api": "claude-opus-5-5-medium", "effort": None, "provider": "agy_cli", "url": "", "cin": 0.0, "cout": 0.0, "key": "", "quota_channel": "google-ai-pro-claude"},
+    "claude-opus-5-5-high": {"api": "claude-opus-5-5-high", "effort": None, "provider": "agy_cli", "url": "", "cin": 0.0, "cout": 0.0, "key": "", "quota_channel": "google-ai-pro-claude"},
+    # Retired 3.x / 4.6 ids kept for audit/ledger cost back-compat only
     "gemini-3.7-flash-high": {"api": "gemini-3.7-flash-high", "effort": None, "provider": "agy_cli", "url": "", "cin": 0.0, "cout": 0.0, "key": "", "quota_channel": "google-ai-pro-gemini"},
     "gemini-3.7-flash-medium": {"api": "gemini-3.7-flash-medium", "effort": None, "provider": "agy_cli", "url": "", "cin": 0.0, "cout": 0.0, "key": "", "quota_channel": "google-ai-pro-gemini"},
     "gemini-3.7-flash-low": {"api": "gemini-3.7-flash-low", "effort": None, "provider": "agy_cli", "url": "", "cin": 0.0, "cout": 0.0, "key": "", "quota_channel": "google-ai-pro-gemini"},
@@ -379,11 +403,38 @@ AGY_CATALOG_CACHE = DATA_DIR / "agy_models.json"
 AGY_CATALOG_TTL_S = 6 * 3600
 AGY_CATALOG_TIMEOUT_S = 20
 
-# gemini-<version>-<family>-<effort>, e.g. gemini-3.8-flash-high.
-AGY_GEMINI_ID_RE = re.compile(r"^gemini-(\d+(?:\.\d+)*)-(flash|pro)-(high|medium|low)$")
+# gemini-[<version>-]<family>-<effort>, e.g. gemini-4-neon-high, gemini-helium-medium, gemini-3.8-flash-high.
+AGY_GEMINI_ID_RE = re.compile(
+    r"^gemini-(?:(\d+(?:\.\d+)*)-)?(neon|carbon|helium|hydrogen|flash|pro)-(xhigh|high|medium|low)$"
+)
+# Any live-served agy model id (gemini-*, claude-*, gpt-*), including orchestrators.
+AGY_SERVED_ID_RE = re.compile(r"^(?:gemini|claude|gpt)-[a-z0-9._-]+$")
 
 # Alias -> (family, effort), resolved against the live catalog on every call.
 FAMILY_ALIASES = {
+    # Gemini 4 family aliases (live catalog)
+    "neon": ("neon", "high"),
+    "gemini-neon": ("neon", "high"),
+    "gemini-neon-xhigh": ("neon", "xhigh"),
+    "gemini-neon-medium": ("neon", "medium"),
+    "gemini-neon-low": ("neon", "low"),
+    "carbon": ("carbon", "high"),
+    "gemini-carbon": ("carbon", "high"),
+    "gemini-carbon-medium": ("carbon", "medium"),
+    "gemini-carbon-low": ("carbon", "low"),
+    "helium": ("helium", "medium"),
+    "gemini-helium": ("helium", "medium"),
+    "gemini-helium-high": ("helium", "high"),
+    "gemini-helium-xhigh": ("helium", "xhigh"),
+    "gemini-helium-medium": ("helium", "medium"),
+    "gemini-helium-low": ("helium", "low"),
+    "hydrogen": ("hydrogen", "low"),
+    "gemini-hydrogen": ("hydrogen", "low"),
+    "gemini-hydrogen-high": ("hydrogen", "high"),
+    "gemini-hydrogen-xhigh": ("hydrogen", "xhigh"),
+    "gemini-hydrogen-medium": ("hydrogen", "medium"),
+    "gemini-hydrogen-low": ("hydrogen", "low"),
+    # Legacy aliases — resolve to 3.x flash/pro if served, else map cleanly to Gemini 4 tiers
     "agy": ("pro", "high"),
     "antigravity": ("pro", "high"),
     "gemini-pro": ("pro", "high"),
@@ -395,8 +446,14 @@ FAMILY_ALIASES = {
     "gemini-flash-low": ("flash", "low"),
 }
 
-# Static gemini model IDs retained in MODELS for pricing/audit back-compat
-# even if dropped from a trimmed or newer live agy catalog.
+# Legacy family -> ordered Gemini 4 fallback pairs when a live catalog no longer serves flash/pro.
+_LEGACY_FAMILY_FALLBACKS: dict[str, tuple[tuple[str, str | None], ...]] = {
+    "pro": (("neon", None), ("carbon", None)),
+    "flash": (("helium", "medium"), ("hydrogen", None)),
+}
+
+# Static agy model IDs retained in MODELS for pricing/audit back-compat
+# even after being dropped from the live agy catalog.
 RETIRED_AGY_MODELS = {
     "gemini-3.7-flash-high",
     "gemini-3.7-flash-medium",
@@ -404,19 +461,36 @@ RETIRED_AGY_MODELS = {
     "gemini-3.6-flash-high",
     "gemini-3.6-flash-medium",
     "gemini-3.6-flash-low",
+    "gemini-3.1-pro-high",
+    "gemini-3.1-pro-low",
+    "claude-sonnet-4-6",
+    "claude-opus-4-6-thinking",
+    "gpt-oss-120b-medium",
 }
+
+_MODEL_ID_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9._-]+$")
 
 
 def parse_agy_models(stdout: str) -> list[str]:
     """Model ids exactly as `agy models` prints them (first token of a data row).
 
-    Rows are "<id>\t<human label>"; the banner line and blanks carry no tab.
+    Supports both legacy tab-separated output (`<id>\\t<label>`) and newer
+    space-padded output with carriage-return spinner prefixes (`\\r...\\r<id>  <label>`).
     """
     ids = []
-    for line in stdout.splitlines():
-        line = line.strip()
-        if line and "\t" in line:
-            ids.append(line.split()[0])
+    for raw_line in stdout.splitlines():
+        # Strip terminal spinner frames before the last carriage return.
+        line = raw_line.rsplit("\r", 1)[-1].strip()
+        if not line:
+            continue
+        if "\t" in line:
+            tok = line.split("\t", 1)[0].strip()
+        elif "  " in line:
+            tok = re.split(r"\s{2,}", line, maxsplit=1)[0].strip()
+        else:
+            continue
+        if _MODEL_ID_TOKEN_RE.match(tok) and "-" in tok:
+            ids.append(tok)
     return ids
 
 
@@ -508,27 +582,42 @@ def agy_served_models(max_age_s: int = AGY_CATALOG_TTL_S) -> list[str]:
     return fresh
 
 
-def latest_agy_model(family: str = "flash", effort: str = "high") -> str:
+def latest_agy_model(family: str = "helium", effort: str = "medium") -> str:
     """Highest-version gemini id of that family/effort the channel serves NOW.
 
-    Version order is numeric per component (3.10 > 3.9), not lexical. Falls
-    back to the newest id of that shape in the static catalog when the CLI and
-    the cache are both unavailable — never to a pinned generation.
+    Version order is numeric per component (3.10 > 3.9, 4 > unversioned (0,)),
+    not lexical. When a legacy family (`flash`/`pro`) is requested against a
+    Gemini 4+ catalog that no longer serves `flash`/`pro`, maps transparently
+    to the corresponding live tier (`helium`/`hydrogen` or `neon`/`carbon`).
+    Falls back to the static catalog when the CLI and cache are both unavailable.
     """
-    def _pick(ids):
+    def _pick(ids, fam: str, eff: str) -> str:
         ranked = []
         for mid in ids:
             m = AGY_GEMINI_ID_RE.match(mid)
-            if m and m.group(2) == family and m.group(3) == effort:
-                ranked.append((tuple(int(n) for n in m.group(1).split(".")), mid))
+            if m and m.group(2) == fam and m.group(3) == eff:
+                ver_str = m.group(1)
+                ver = tuple(int(n) for n in ver_str.split(".")) if ver_str else (0,)
+                ranked.append((ver, mid))
         return max(ranked)[1] if ranked else ""
 
-    live = _pick(agy_served_models())
-    if live:
-        return register_agy_model(live)
-    static = _pick(list(MODELS))
+    served = agy_served_models()
+    if served:
+        live = _pick(served, family, effort)
+        if live:
+            return register_agy_model(live)
+        for fb_fam, fb_eff in _LEGACY_FAMILY_FALLBACKS.get(family, ()):
+            live = _pick(served, fb_fam, fb_eff or effort)
+            if live:
+                return register_agy_model(live)
+
+    static = _pick(list(MODELS), family, effort)
     if static:
         return static
+    for fb_fam, fb_eff in _LEGACY_FAMILY_FALLBACKS.get(family, ()):
+        static = _pick(list(MODELS), fb_fam, fb_eff or effort)
+        if static:
+            return static
     raise ValueError(f"no gemini {family}-{effort} model served by agy or in the catalog")
 
 
@@ -582,15 +671,15 @@ def copilot_premium_multiplier(model_name: str) -> float:
 
 
 ROUTER_DEFAULTS_SEED = {
-    "worker_model": "gemini-flash",
-    "agent_model": "gemini-flash",
-    "research_model": "gemini-flash",
+    "worker_model": "gemini-helium-medium",
+    "agent_model": "gemini-helium-medium",
+    "research_model": "gemini-hydrogen-low",
 }
 
 
 def router_default(kind: str) -> str:
     path = DATA_DIR / "router_defaults.json"
-    fallback = ROUTER_DEFAULTS_SEED.get(f"{kind}_model", "gemini-flash")
+    fallback = ROUTER_DEFAULTS_SEED.get(f"{kind}_model", "gemini-helium-medium")
     try:
         if not path.exists():
             DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -629,7 +718,7 @@ MODEL_PRICES_SEED = {
     },
 }
 
-_EFFORT_SUFFIX_RE = re.compile(r"-(?:high|medium|low)$")
+_EFFORT_SUFFIX_RE = re.compile(r"-(?:xhigh|high|medium|low)$")
 
 
 def _price_row_id(model_id: str) -> str:
@@ -746,7 +835,7 @@ def resolve_model(name: str) -> str:
         return key
     resolved = ALIASES.get(key)
     if resolved is None:
-        if AGY_GEMINI_ID_RE.match(key) and key in agy_served_models():
+        if AGY_SERVED_ID_RE.match(key) and key in agy_served_models():
             # A generation newer than this file: the channel serves it, so it
             # is a real model, not a typo. Register instead of rejecting.
             return register_agy_model(key)

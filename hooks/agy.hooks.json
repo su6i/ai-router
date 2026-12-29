@@ -1,0 +1,57 @@
+{
+  "su6i-session-continuity": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "{REPO}/.venv/bin/python {REPO}/hooks/agy/session_start.py",
+        "timeout": 12
+      }
+    ]
+  },
+  "su6i-pre-tool-guards": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "{REPO}/.venv/bin/python {REPO}/hooks/agy/pre_tool_guard.py",
+            "timeout": 12
+          }
+        ]
+      }
+    ]
+  },
+  "su6i-post-tool-ops": {
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "{REPO}/.venv/bin/python {REPO}/hooks/agy/post_tool_ops.py",
+            "timeout": 12
+          }
+        ]
+      }
+    ]
+  },
+  "su6i-notice-flush": {
+    "PostInvocation": [
+      {
+        "type": "command",
+        "command": "{REPO}/.venv/bin/python {REPO}/hooks/agy/notice_flush.py",
+        "timeout": 5
+      }
+    ]
+  },
+  "su6i-stop-ops": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "{REPO}/.venv/bin/python {REPO}/hooks/agy/stop_ops.py",
+        "timeout": 15
+      }
+    ]
+  }
+}

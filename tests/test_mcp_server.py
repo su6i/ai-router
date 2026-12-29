@@ -440,11 +440,16 @@ def test_delegate_research_default_model(tmp_path, monkeypatch):
         models_called.append(model)
         return "status        : COMPLETED\noutput saved  : /dev/null\n"
 
+    monkeypatch.setattr(d, "DATA_DIR", tmp_path)
     monkeypatch.setattr(d, "agent_delegate", fake_agent_delegate)
-    monkeypatch.setattr(d, "agy_served_models", lambda *a, **kw: ["gemini-3.9-flash-high", "gemini-3.8-flash-high", "gemini-3.1-pro-high"])
+    monkeypatch.setattr(
+        d,
+        "agy_served_models",
+        lambda *a, **kw: ["gemini-5-hydrogen-low", "gemini-4-hydrogen-low", "gemini-4-neon-high"],
+    )
 
     server.handle_delegate_research({"question": "default test"})
-    assert models_called == ["gemini-3.9-flash-high"]
+    assert models_called == ["gemini-5-hydrogen-low"]
 
 
 def test_delegate_research_explicit_model_agy(tmp_path, monkeypatch):

@@ -38,6 +38,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 CANONICAL = REPO / "hooks" / "settings.hooks.json"
+CANONICAL_AGY = REPO / "hooks" / "agy.hooks.json"
 PLIST_LABEL = "com.ai-router.hooks-sync"
 
 
@@ -77,6 +78,74 @@ def render_canonical() -> dict:
     text = text.replace("{CLAUDE_HOME}", str(Path.home() / ".claude"))
     text = text.replace("{HOME}", str(Path.home()))
     return json.loads(text)
+
+
+def render_canonical_agy() -> dict:
+    text = CANONICAL_AGY.read_text("utf-8")
+    text = text.replace("{REPO}", str(REPO))
+    text = text.replace("{HOME}", str(Path.home()))
+    return json.loads(text)
+
+
+def discover_agy_config_dirs() -> list[Path]:
+    """Antigravity global config dir (`~/.gemini/config`), when `~/.gemini` exists."""
+    home = Path.home()
+    env_dir = os.environ.get("AGY_CONFIG_DIR")
+    candidates = [Path(env_dir).expanduser()] if env_dir else [home / ".gemini" / "config"]
+    out: list[Path] = []
+    for c in candidates:
+        if c.is_dir() or c.parent.is_dir():
+            out.append(c)
+    return out
+
+
+def merge_agy(existing: dict, canonical: dict) -> tuple[dict, list[str]]:
+    """Merge canonical named hook groups into an Antigravity `hooks.json` object.
+
+    Preserves any non-canonical user hook groups untouched. For each canonical
+    named group, updates it when missing or different (idempotent on re-run).
+    """
+    merged = json.loads(json.dumps(existing)) if isinstance(existing, dict) else {}
+    changes: list[str] = []
+    for name, spec in canonical.items():
+        if merged.get(name) == spec:
+            continue
+        verb = "update" if name in merged else "add"
+        merged[name] = json.loads(json.dumps(spec))
+        changes.append(f"agy[{name}] ({verb})")
+    return merged, changes
+
+
+def sync_agy_dir(cfg_dir: Path, canonical: dict, apply: bool) -> tuple[int, list[str], str | None]:
+    """Sync canonical Antigravity hooks into `<cfg_dir>/hooks.json`."""
+    hooks_path = cfg_dir / "hooks.json"
+    data: dict = {}
+    try:
+        exists = hooks_path.exists()
+    except OSError as e:
+        return 0, [], f"unreadable hooks.json: {e}"
+    if exists:
+        try:
+            data = json.loads(hooks_path.read_text("utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError, OSError) as e:
+            return 0, [], f"unparseable hooks.json: {e}"
+        if not isinstance(data, dict):
+            return 0, [], "hooks.json is not a JSON object"
+
+    merged, changes = merge_agy(data, canonical)
+    if not changes:
+        return 0, [], None
+
+    if apply:
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        if hooks_path.exists():
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            shutil.copy2(hooks_path, hooks_path.with_name(f"hooks.json.bak-{stamp}"))
+        tmp = hooks_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(merged, indent=2, ensure_ascii=False) + "\n", "utf-8")
+        os.replace(tmp, hooks_path)
+
+    return len(changes), changes, None
 
 
 def _norm_cmd(command: str | None) -> str:
@@ -206,8 +275,9 @@ def main() -> None:
 
     canonical = render_canonical()
     dirs = discover_config_dirs()
-    if not dirs:
-        print("no Claude Code config dir found", file=sys.stderr)
+    agy_dirs = discover_agy_config_dirs() if CANONICAL_AGY.is_file() else []
+    if not dirs and not agy_dirs:
+        print("no Claude Code or Antigravity config dir found", file=sys.stderr)
         sys.exit(2)
 
     drift = failed = 0
@@ -226,6 +296,23 @@ def main() -> None:
         print(f"[{stamp}] {cfg}: {verb} {n} hook(s)")
         for a in added:
             print(f"    - {a}")
+
+    if agy_dirs:
+        canonical_agy = render_canonical_agy()
+        for agy_cfg in agy_dirs:
+            n, changes, err = sync_agy_dir(agy_cfg, canonical_agy, args.apply)
+            if err:
+                failed += 1
+                print(f"[{stamp}] {agy_cfg}: SKIPPED — {err}", file=sys.stderr)
+                continue
+            if n == 0:
+                print(f"[{stamp}] {agy_cfg}: ok (agy hooks complete)")
+                continue
+            drift += n
+            verb = "installed" if args.apply else "DRIFT"
+            print(f"[{stamp}] {agy_cfg}: {verb} {n} agy hook group(s)")
+            for c in changes:
+                print(f"    - {c}")
 
     if failed:
         sys.exit(2)

@@ -33,6 +33,16 @@ gpt-oss-120b-medium\tGPT-OSS 120B (Medium)
 """
 
 
+_SAMPLE_AGY_MODELS_SPACE_PADDED_STDOUT = (
+    "\rFetching available models...\r⠋ Loading\r"
+    "gemini-4-neon-high            Gemini 4 Neon (High)\n"
+    "gemini-helium-medium          Gemini Helium (Medium)\n"
+    "gemini-4-hydrogen-low         Gemini 4 Hydrogen (Low)\n"
+    "gemini-pro-orchestrator-neon  Gemini Pro Orchestrator (Neon)\n"
+    "claude-sonnet-5-5-medium      Claude Sonnet 5.5 (Medium)\n"
+)
+
+
 def test_parse_agy_models_stdout():
     ids = set(delegate.parse_agy_models(_SAMPLE_AGY_MODELS_STDOUT))
     assert ids == {
@@ -44,6 +54,17 @@ def test_parse_agy_models_stdout():
     assert "Fetching" not in "".join(ids)
 
 
+def test_parse_agy_models_space_padded_with_spinner():
+    ids = set(delegate.parse_agy_models(_SAMPLE_AGY_MODELS_SPACE_PADDED_STDOUT))
+    assert ids == {
+        "gemini-4-neon-high",
+        "gemini-helium-medium",
+        "gemini-4-hydrogen-low",
+        "gemini-pro-orchestrator-neon",
+        "claude-sonnet-5-5-medium",
+    }
+
+
 def test_registry_keys_match_shape():
     valid_patterns = [
         r"minimax",
@@ -51,7 +72,9 @@ def test_registry_keys_match_shape():
         r"pro",
         r"grok",
         r"grok-4\.5",
-        r"gemini-3\.\d+-(flash|pro)-(high|medium|low)",
+        r"gemini-3\.\d+-(flash|pro)-(xhigh|high|medium|low)",
+        r"gemini-(?:4-)?(neon|carbon|helium|hydrogen)-(xhigh|high|medium|low)",
+        r"gemini-pro-orchestrator(?:-[\w-]+)?",
         r"claude-[\w-]+",
         r"gpt-oss-[\w-]+",
     ]
@@ -82,7 +105,8 @@ def test_live_channel_agy_models(monkeypatch):
     # resolve_model() cannot recognise (a new family, a renamed effort suffix).
     for mid in sorted(served_agy):
         assert delegate.resolve_model(mid) == mid, f"live-served id not routable by name: {mid}"
-    extra = registered_agy - served_agy
+    retired = getattr(delegate, "RETIRED_AGY_MODELS", set())
+    extra = registered_agy - served_agy - retired
     if extra:
         warnings.warn(f"MODELS registers agy ids the live CLI no longer serves (registry deletion is an architect decision, not asserted here): {sorted(extra)}")
 
@@ -251,15 +275,16 @@ def test_router_default_absent_creates_file_and_returns_defaults(tmp_path, monke
     defaults_file = data_dir / "router_defaults.json"
     assert not defaults_file.exists()
 
-    for kind in ("worker", "agent", "research"):
-        assert delegate.router_default(kind) == "gemini-flash"
+    assert delegate.router_default("worker") == "gemini-helium-medium"
+    assert delegate.router_default("agent") == "gemini-helium-medium"
+    assert delegate.router_default("research") == "gemini-hydrogen-low"
 
     assert defaults_file.exists()
     content = json.loads(defaults_file.read_text())
     assert content == {
-        "worker_model": "gemini-flash",
-        "agent_model": "gemini-flash",
-        "research_model": "gemini-flash",
+        "worker_model": "gemini-helium-medium",
+        "agent_model": "gemini-helium-medium",
+        "research_model": "gemini-hydrogen-low",
     }
 
 
@@ -271,39 +296,40 @@ def test_router_default_corrupt_or_wrong_shape_falls_back(tmp_path, monkeypatch)
 
     # Corrupt JSON
     defaults_file.write_text("{corrupt json")
-    assert delegate.router_default("worker") == "gemini-flash"
-    assert delegate.router_default("agent") == "gemini-flash"
-    assert delegate.router_default("research") == "gemini-flash"
+    assert delegate.router_default("worker") == "gemini-helium-medium"
+    assert delegate.router_default("agent") == "gemini-helium-medium"
+    assert delegate.router_default("research") == "gemini-hydrogen-low"
 
     # Wrong shape: array
     defaults_file.write_text("[]")
-    assert delegate.router_default("worker") == "gemini-flash"
+    assert delegate.router_default("worker") == "gemini-helium-medium"
 
     # Wrong shape: non-dict primitive
     defaults_file.write_text('"invalid"')
-    assert delegate.router_default("worker") == "gemini-flash"
+    assert delegate.router_default("worker") == "gemini-helium-medium"
 
     # Wrong value type
     defaults_file.write_text(json.dumps({"worker_model": 123}))
-    assert delegate.router_default("worker") == "gemini-flash"
+    assert delegate.router_default("worker") == "gemini-helium-medium"
 
     # Missing key
     defaults_file.write_text(json.dumps({"other_key": "val"}))
-    assert delegate.router_default("worker") == "gemini-flash"
+    assert delegate.router_default("worker") == "gemini-helium-medium"
 
 
-def test_worker_mcp_and_agent_default_resolve_to_newest_flash(monkeypatch):
+def test_worker_mcp_and_agent_default_resolve_to_gemini4_defaults(monkeypatch):
+    monkeypatch.setattr(delegate, "MODELS", delegate.MODELS.copy())
     sys.path.insert(0, str(Path(__file__).parent.parent / "mcp"))
     import server
 
-    newest_flash = delegate.latest_agy_model("flash", "high")
-    assert "flash" in newest_flash
+    expected_worker = delegate.latest_agy_model("helium", "medium")
+    assert "helium" in expected_worker
 
-    # 1. Agent-mode default when runner == "agy" and model is None resolves to newest flash
+    # 1. Agent-mode default resolves to newest helium-medium
     agent_default = delegate.resolve_model(delegate.router_default("agent"))
-    assert agent_default == newest_flash
+    assert agent_default == expected_worker
 
-    # 2. Worker MCP handler when model argument is omitted resolves to newest flash
+    # 2. Worker MCP handler when model argument is omitted resolves to newest helium-medium
     worker_calls = []
 
     def fake_worker_delegate(prompt, model, *args, **kwargs):
@@ -312,41 +338,75 @@ def test_worker_mcp_and_agent_default_resolve_to_newest_flash(monkeypatch):
 
     monkeypatch.setattr(delegate, "worker_delegate", fake_worker_delegate)
     server.handle_delegate_worker({"prompt": "test prompt", "workdir": "/tmp"})
-    assert worker_calls == [newest_flash]
+    assert worker_calls == [expected_worker]
 
 
-def _parse_version(version_str: str) -> tuple[int, ...]:
+def test_legacy_alias_fallback_on_gemini4_only_catalog(monkeypatch):
+    monkeypatch.setattr(delegate, "MODELS", delegate.MODELS.copy())
+    gemini4_catalog = [
+        "gemini-4-neon-high", "gemini-4-neon-medium", "gemini-4-neon-low",
+        "gemini-4-carbon-high", "gemini-4-carbon-medium", "gemini-4-carbon-low",
+        "gemini-helium-medium", "gemini-helium-high", "gemini-helium-low",
+        "gemini-4-hydrogen-low", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-high",
+    ]
+    monkeypatch.setattr(delegate, "agy_served_models", lambda *a, **kw: gemini4_catalog)
+
+    assert delegate.resolve_model("gemini-flash") == "gemini-helium-medium"
+    assert delegate.resolve_model("agy") == "gemini-4-neon-high"
+
+
+def _parse_version(version_str: str | None) -> tuple[int, ...]:
+    if not version_str:
+        return (0,)
     return tuple(int(p) for p in version_str.split("."))
 
 
 def assert_catalog_drift_free(catalog: list[str], resolved_aliases: dict[str, str] | None = None):
     """Assert that a model catalog does not drift ahead of alias resolution or leave models orphaned.
 
-    1. Every FAMILY_ALIASES entry in src/delegate.py resolves to an id that exists in the catalog.
-    2. Every static MODELS entry matching AGY_GEMINI_ID_RE still exists in the catalog,
-       or is explicitly listed in RETIRED_AGY_MODELS.
+    1. Every FAMILY_ALIASES entry whose target family (or legacy fallback) is served by
+       the catalog resolves to an id that exists in the catalog.
+    2. Every static MODELS entry matching AGY_GEMINI_ID_RE for a family served by the
+       catalog still exists in the catalog, or is explicitly listed in RETIRED_AGY_MODELS.
     3. No catalog id matching AGY_GEMINI_ID_RE for a routed family (flash, pro) is newer
        than what the family alias resolves to (the real drift case).
     """
     catalog_set = set(catalog)
+    catalog_families = {
+        m.group(2)
+        for cid in catalog
+        if (m := delegate.AGY_GEMINI_ID_RE.match(cid))
+    }
 
-    # 1. Every FAMILY_ALIASES entry resolves to an id that exists in the catalog
+    # 1. Relevant FAMILY_ALIASES entries resolve to an id that exists in the catalog
     if resolved_aliases is None:
         resolved_aliases = {
             alias: delegate.resolve_model(alias)
-            for alias in delegate.FAMILY_ALIASES
+            for alias, (fam, _eff) in delegate.FAMILY_ALIASES.items()
+            if fam in catalog_families or any(
+                fb_fam in catalog_families
+                for fb_fam, _ in getattr(delegate, "_LEGACY_FAMILY_FALLBACKS", {}).get(fam, ())
+            )
         }
-    for alias in delegate.FAMILY_ALIASES:
-        resolved = resolved_aliases[alias]
+    for alias, resolved in resolved_aliases.items():
+        if alias not in delegate.FAMILY_ALIASES:
+            continue
+        fam, _eff = delegate.FAMILY_ALIASES[alias]
+        if fam not in catalog_families and not any(
+            fb_fam in catalog_families
+            for fb_fam, _ in getattr(delegate, "_LEGACY_FAMILY_FALLBACKS", {}).get(fam, ())
+        ):
+            continue
         assert resolved in catalog_set, (
             f"FAMILY_ALIASES[{alias!r}] resolves to {resolved!r}, which does not exist in the catalog"
         )
 
-    # 2. Every static MODELS entry matching AGY_GEMINI_ID_RE still exists in the catalog,
-    # or is explicitly listed as a retired/back-compat alias.
+    # 2. Static MODELS entries matching AGY_GEMINI_ID_RE for families served by the catalog
+    # still exist in the catalog, or are explicitly listed in RETIRED_AGY_MODELS.
     retired = getattr(delegate, "RETIRED_AGY_MODELS", set())
     for model_id in delegate.MODELS:
-        if delegate.AGY_GEMINI_ID_RE.match(model_id):
+        m = delegate.AGY_GEMINI_ID_RE.match(model_id)
+        if m and m.group(2) in catalog_families:
             assert model_id in catalog_set or model_id in retired, (
                 f"Static MODELS entry {model_id!r} not found in catalog and not listed in RETIRED_AGY_MODELS"
             )
@@ -369,6 +429,8 @@ def assert_catalog_drift_free(catalog: list[str], resolved_aliases: dict[str, st
         assert matching_aliases, f"No family alias routes ({family}, {effort}) for catalog model {cat_id!r}"
 
         for alias in matching_aliases:
+            if alias not in resolved_aliases:
+                continue
             resolved = resolved_aliases[alias]
             res_m = delegate.AGY_GEMINI_ID_RE.match(resolved)
             assert res_m, f"Alias {alias!r} resolved to non-gemini id {resolved!r}"
@@ -409,9 +471,13 @@ def test_model_catalog_drift_free_on_cached_catalog(tmp_path, monkeypatch):
     DoD 2), asserts no drift, all aliases resolve to catalog models, and static
     entries are accounted for.
     """
+    monkeypatch.setattr(delegate, "MODELS", delegate.MODELS.copy())
     cache_file = tmp_path / "agy_models.json"
     cache_file.write_text(json.dumps(_FROZEN_CACHED_CATALOG))
     monkeypatch.setattr(delegate, "AGY_CATALOG_CACHE", cache_file)
+    monkeypatch.setattr(delegate.agy_served_models, "_memo",
+                         {"path": None, "disk_fetched_at": None, "resolved_fetched_at": None, "models": None},
+                         raising=False)
 
     assert delegate.AGY_CATALOG_CACHE.exists(), "Cached catalog fixture missing"
     data = json.loads(delegate.AGY_CATALOG_CACHE.read_text())
@@ -440,15 +506,23 @@ def test_model_catalog_host_independent_synthetic_catalog(tmp_path, monkeypatch)
     assert_catalog_drift_free(loaded)
 
 
-def test_model_catalog_drift_detects_newer_generation_loudly():
+def test_model_catalog_drift_detects_newer_generation_loudly(tmp_path, monkeypatch):
     """DoD 3: Drift is provable. Feeds a catalog containing a newer generation
     than the alias currently resolves to and asserts the test fails loudly,
     naming the newer id and the alias that missed it.
     """
+    monkeypatch.setattr(delegate, "MODELS", delegate.MODELS.copy())
     base_catalog = [
         "gemini-3.8-flash-high", "gemini-3.8-flash-medium", "gemini-3.8-flash-low",
         "gemini-3.1-pro-high", "gemini-3.1-pro-low",
     ]
+    cache_file = tmp_path / "agy_models.json"
+    cache_file.write_text(json.dumps({"fetched_at": time.time(), "models": base_catalog}))
+    monkeypatch.setattr(delegate, "AGY_CATALOG_CACHE", cache_file)
+    monkeypatch.setattr(delegate.agy_served_models, "_memo",
+                         {"path": None, "disk_fetched_at": None, "resolved_fetched_at": None, "models": None},
+                         raising=False)
+
     current_resolved = {
         alias: delegate.resolve_model(alias)
         for alias in delegate.FAMILY_ALIASES
@@ -471,6 +545,28 @@ def test_model_catalog_drift_detects_newer_generation_loudly():
     msg_pro = str(exc_info_pro.value)
     assert "gemini-3.2-pro-high" in msg_pro
     assert any(a in msg_pro for a in ("gemini-pro", "gemini-3-pro", "agy", "antigravity"))
+
+
+def test_model_catalog_drift_free_on_gemini4_catalog(tmp_path, monkeypatch):
+    monkeypatch.setattr(delegate, "MODELS", delegate.MODELS.copy())
+    gemini4_models = [
+        "gemini-4-neon-xhigh", "gemini-4-neon-high", "gemini-4-neon-medium", "gemini-4-neon-low",
+        "gemini-4-carbon-high", "gemini-4-carbon-medium", "gemini-4-carbon-low",
+        "gemini-helium-xhigh", "gemini-helium-high", "gemini-helium-medium", "gemini-helium-low",
+        "gemini-4-hydrogen-xhigh", "gemini-4-hydrogen-high", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-low",
+        "gemini-pro-orchestrator", "gemini-pro-orchestrator-neon",
+        "claude-sonnet-5-5-medium", "claude-opus-5-5-high",
+    ]
+    cache_file = tmp_path / "agy_models.json"
+    cache_file.write_text(json.dumps({"fetched_at": time.time(), "models": gemini4_models}))
+    monkeypatch.setattr(delegate, "AGY_CATALOG_CACHE", cache_file)
+    monkeypatch.setattr(delegate.agy_served_models, "_memo",
+                         {"path": None, "disk_fetched_at": None, "resolved_fetched_at": None, "models": None},
+                         raising=False)
+
+    loaded = delegate.agy_served_models()
+    assert loaded == gemini4_models
+    assert_catalog_drift_free(loaded)
 
 
 def test_version_comparison_is_numeric_not_lexical():

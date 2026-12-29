@@ -271,8 +271,9 @@ running last month's model. So no default here names a generation:
 | --- | --- |
 | `agy`, `antigravity`, `gemini-pro` | newest `gemini-*-pro-high` the channel serves |
 | `gemini-pro-low` | newest `gemini-*-pro-low` |
-| `gemini-flash`, `agy-flash` | newest `gemini-*-flash-high` |
+| `gemini-flash`, `agy-flash` | newest `gemini-*-flash-high` (or Gemini 4 fallback) |
 | `gemini-flash-medium` / `gemini-flash-low` | newest flash at that effort |
+| `gemini-helium-medium`, `gemini-hydrogen-low` | Gemini 4 tiers (`neon`/`carbon`/`helium`/`hydrogen`/`xhigh`, plus orchestrator & Claude 5.5) |
 
 `delegate.agy_served_models()` reads the live `agy models` listing and caches it
 in the vault (`<data>/agy_models.json`, 6-hour TTL), so resolution costs one
@@ -454,11 +455,13 @@ ingest — while the primary account had all of them. Nothing errored and nothin
 was logged: the enforcement layer simply did not exist for that account, so
 agents fell straight back to `grep`/`cat` (measured 2026-09-09).
 
-`hooks/settings.hooks.json` is the single source of truth for the hook set,
-written with `{REPO}` / `{CLAUDE_HOME}` / `{HOME}` tokens so it is not tied to one
-machine. `scripts/sync_hooks.py` renders it and merges it into every config dir
-it *discovers* — `~/.claude`, every `~/.config/claude*`, and `$CLAUDE_CONFIG_DIR`
-— so an account created next month is covered without editing any list. The merge
+`hooks/settings.hooks.json` (Claude Code) and `hooks/agy.hooks.json` (`hooks/agy/`,
+Antigravity) are the single sources of truth for the hook sets, written with
+`{REPO}` / `{CLAUDE_HOME}` / `{HOME}` tokens so they are not tied to one
+machine. `scripts/sync_hooks.py` renders and merges them into every Claude
+config dir it *discovers* — `~/.claude`, every `~/.config/claude*`, and
+`$CLAUDE_CONFIG_DIR` — as well as Antigravity's `~/.gemini/config/hooks.json`,
+so an account created next month is covered without editing any list. The merge
 is strictly additive and keyed on (event, matcher, normalised command): an
 account-local hook is never removed, `~` and absolute paths count as the same
 hook, and a re-run changes nothing. A `settings.json` that does not parse is
@@ -855,21 +858,21 @@ discover and use cheap delegation mid-task without anyone remembering to ask.
 
 | Door | Best For | Default Model | Notes |
 | --- | --- | --- | --- |
-| **`delegate_research`** | Fact lookup, live-data checks, doc verification | from `router_defaults.json` — `gemini-flash`, the newest flash the channel serves, resolved live (grounded search, **$0**) | Live A/B on one-day-old facts (2026-09-04): flash 3/3 correct at **$0**, `grok` 3/3 at **$0.0536**, `deepseek-v4-flash` cannot search at all. Paid `grok` must be named explicitly (~$0.02–$0.05/call). |
-| **`delegate_worker`** | Known files: mechanical changes, tests, boilerplate | from `router_defaults.json` — `gemini-flash` (D-233) | Pass known file paths. Generated code never crosses the wire. |
-| **`delegate_agent`** | Unknown files: multi-step find+fix, exploration | from `router_defaults.json` — `gemini-flash` (D-233) | Wraps `agy` headless or `codewhale exec`. Returns a short summary. |
+| **`delegate_research`** | Fact lookup, live-data checks, doc verification | from `router_defaults.json` — `gemini-hydrogen-low` (grounded search, **$0**) | Live A/B on one-day-old facts (2026-09-04): flash 3/3 correct at **$0**, `grok` 3/3 at **$0.0536**, `deepseek-v4-flash` cannot search at all. Paid `grok` must be named explicitly (~$0.02–$0.05/call). |
+| **`delegate_worker`** | Known files: mechanical changes, tests, boilerplate | from `router_defaults.json` — `gemini-helium-medium` | Pass known file paths. Generated code never crosses the wire. |
+| **`delegate_agent`** | Unknown files: multi-step find+fix, exploration | from `router_defaults.json` — `gemini-helium-medium` | Wraps `agy` headless or `codewhale exec`. Returns a short summary. |
 | **`send_to_owner`** | Delivery of files directly to owner's Telegram | N/A | Bypasses context limits, useful for final WO deliverables. |
 | **`dashboard_push`** | Refresh the two pinned Telegram dashboards | N/A | Edits in place; returns a short status line only, never the dashboard body. |
 
 ### Defaults are configuration, not code (D-233)
 
-Since 2026-09-04 the default model for all three doors is **Gemini 3.8 Flash**,
-reached through the live alias `gemini-flash` — the newest flash the agy catalog
-serves, never a pinned generation. The defaults themselves live in
-`<vault>/data/router_defaults.json`:
+The built-in defaults are `gemini-helium-medium` for `worker`/`agent` and
+`gemini-hydrogen-low` for `research`/digest, resolved live against the agy
+catalog (with legacy `flash`/`pro` alias fallbacks). The defaults themselves
+live in `<vault>/data/router_defaults.json`:
 
 ```json
-{"worker_model": "gemini-flash", "agent_model": "gemini-flash", "research_model": "gemini-flash"}
+{"worker_model": "gemini-helium-medium", "agent_model": "gemini-helium-medium", "research_model": "gemini-hydrogen-low"}
 ```
 
 Changing the ladder is a config edit, not a commit. `router_default(kind)` falls back
@@ -921,8 +924,7 @@ claude mcp add --scope user ai-router -- python3 /Users/su6i/@-github/ai-router/
 Three tools only, all capped — no uncapped chat tool, ever:
 
 - **`delegate_research`** — fact lookup / live-data checks / doc
-  verification. **The default is `gemini-flash` — the newest Gemini flash the
-  agy channel serves at the moment of the call — on the Google AI Pro
+  verification. **The default is `gemini-hydrogen-low` on the Google AI Pro
   subscription: $0, using its own grounded web search**. (Code-writing tools stay
   on the pro family via `agy`; triage/lookup is a cheap high-throughput call where
   flash is the right family — a quality/latency split, not a cost split, since both

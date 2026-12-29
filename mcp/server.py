@@ -149,11 +149,15 @@ TOOLS = [
             "properties": {
                 "question": {"type": "string"},
                 "model": {"type": "string",
-                          "enum": ["gemini-flash", "agy", "grok", "grok-4.5"],
+                          "enum": [
+                              "gemini-hydrogen-low", "gemini-hydrogen-medium", "gemini-hydrogen-high",
+                              "gemini-helium-medium", "gemini-helium-high",
+                              "gemini-carbon", "gemini-neon",
+                              "gemini-flash", "agy", "grok", "grok-4.5",
+                          ],
                           "description": f"router alias; default is read live from router_defaults.json "
-                                         f"(currently {d.router_default('research')}, $0, newest flash "
-                                         f"generation live) / agy (newest Gemini Pro, $0) or the "
-                                         f"PAID grok (4.3) / grok-4.5"},
+                                         f"(currently {d.router_default('research')}, $0 via agy) "
+                                         f"or PAID grok (4.3) / grok-4.5"},
                 "max_output_tokens": {"type": "integer", "default": 500, "maximum": 2000,
                                       "description": "grok only; agy is not token-capped"},
                 "search": {"type": "boolean", "default": True,

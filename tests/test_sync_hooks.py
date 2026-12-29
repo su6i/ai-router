@@ -75,3 +75,63 @@ def test_canonical_file_renders_and_covers_the_guard_hooks():
     for guard in ("code_lookup_gate.py", "delegate_nudge.py", "layer_guard.py",
                   "session_start_brief.py", "rag-session-ingest.sh"):
         assert guard in rendered, f"{guard} missing from the canonical hook set"
+
+
+def test_render_canonical_agy_covers_hooks_and_replaces_tokens():
+    rendered_obj = sync_hooks.render_canonical_agy()
+    rendered = json.dumps(rendered_obj)
+    assert "{REPO}" not in rendered and "{HOME}" not in rendered
+    for script in ("session_start.py", "pre_tool_guard.py", "post_tool_ops.py",
+                   "notice_flush.py", "stop_ops.py"):
+        assert script in rendered, f"{script} missing from canonical agy hooks"
+
+
+def test_merge_agy_adds_updates_preserves_user_and_idempotent():
+    canon_agy = {
+        "group-a": {"Stop": [{"type": "command", "command": "python a.py"}]},
+        "group-b": {"PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "python b.py"}]}]},
+    }
+    existing = {
+        "user-custom": {"Stop": [{"type": "command", "command": "python mine.py"}]},
+        "group-a": {"Stop": [{"type": "command", "command": "python old_a.py"}]},
+    }
+    merged, changes = sync_hooks.merge_agy(existing, canon_agy)
+    assert "agy[group-a] (update)" in changes
+    assert "agy[group-b] (add)" in changes
+    assert merged["user-custom"] == existing["user-custom"]
+    assert merged["group-a"] == canon_agy["group-a"]
+    assert merged["group-b"] == canon_agy["group-b"]
+
+    again, changes2 = sync_hooks.merge_agy(merged, canon_agy)
+    assert changes2 == []
+    assert again == merged
+
+
+def test_sync_agy_dir_writes_valid_json_with_backup(tmp_path):
+    cfg = tmp_path / "gemini-config"
+    cfg.mkdir()
+    hooks_path = cfg / "hooks.json"
+    hooks_path.write_text(json.dumps({"user-group": {"Stop": []}}))
+
+    canon_agy = {"su6i-stop": {"Stop": [{"type": "command", "command": "python stop.py"}]}}
+    n, changes, err = sync_hooks.sync_agy_dir(cfg, canon_agy, apply=True)
+    assert n == 1 and err is None and len(changes) == 1
+    assert list(cfg.glob("hooks.json.bak-*")), "expected backup file when updating existing hooks.json"
+
+    data = json.loads(hooks_path.read_text())
+    assert "user-group" in data
+    assert data["su6i-stop"] == canon_agy["su6i-stop"]
+
+    # Idempotent on re-run
+    assert sync_hooks.sync_agy_dir(cfg, canon_agy, apply=True) == (0, [], None)
+
+
+def test_sync_agy_dir_skips_unparseable_hooks_json(tmp_path):
+    cfg = tmp_path / "gemini-broken"
+    cfg.mkdir()
+    hooks_path = cfg / "hooks.json"
+    hooks_path.write_text("{not valid json")
+    canon_agy = {"su6i-stop": {"Stop": [{"type": "command", "command": "python stop.py"}]}}
+    n, changes, err = sync_hooks.sync_agy_dir(cfg, canon_agy, apply=True)
+    assert n == 0 and changes == [] and "unparseable" in err
+    assert hooks_path.read_text() == "{not valid json"
