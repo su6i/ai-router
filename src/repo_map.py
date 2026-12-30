@@ -15,8 +15,11 @@ def generate_repo_map(cwd="."):
     py_class_re = re.compile(r"^class\s+([a-zA-Z_][a-zA-Z0-9_]*)\b")
     sh_func_re = re.compile(r"^(?:function\s+)?([a-zA-Z_][a-zA-Z0-9_.-]*)\s*\(\)\s*\{")
 
+    excluded_prefixes = ("docs/legacy/", "tests/fixtures/")
     for f in files:
         if not f.endswith((".py", ".sh")):
+            continue
+        if f.startswith(excluded_prefixes):
             continue
         path = os.path.join(cwd, f)
         if not os.path.isfile(path):
