@@ -180,6 +180,7 @@ def maybe_context_warn(payload: dict[str, Any]) -> None:
         marker = state_dir / str(th)
         if tokens >= th and not marker.exists():
             marker.touch()
+            common.log_guard_event("agy_context_warn", "warn", f"context_threshold_{th // 1000}k", extra={"runtime": "agy", "tokens": tokens})
             common.queue_notice(payload, WARN_MSG.format(k=th // 1000), user_only=False)
             return
 
@@ -268,7 +269,8 @@ def maybe_post_commit_session_check(payload: dict[str, Any], tool_name: str, arg
         if proc.returncode != 0 or not proc.stdout.strip().isdigit():
             return
         last_commit = int(proc.stdout.strip())
-    except Exception:
+    except Exception as exc:
+        common.log_guard_event("agy_post_commit_check", "fail_open", "git_log_failed", error=exc, extra={"runtime": "agy"})
         return
 
     if (time.time() - last_commit) > 10800:
@@ -278,6 +280,7 @@ def maybe_post_commit_session_check(payload: dict[str, Any], tool_name: str, arg
     sess = common.VAULT / slug / "workspace" / "SESSION.md"
     sess_mtime = int(sess.stat().st_mtime) if sess.is_file() else 0
     if sess_mtime < last_commit:
+        common.log_guard_event("agy_post_commit_check", "warn", "session_md_stale_after_commit", extra={"runtime": "agy", "repo": slug})
         common.queue_notice(
             payload,
             f"⚠️ کد کامیت شد ولی SESSION.md ({slug}) هنوز آپدیت نشده — قبل از /clear خلاصه‌ی سشن را ثبت کن.",
@@ -304,6 +307,7 @@ def main() -> None:
 if __name__ == "__main__":
     try:
         main()
-    except Exception:
+    except Exception as exc:
+        common.log_guard_event("agy_post_tool_ops", "fail_open", "unhandled_exception", error=exc, extra={"runtime": "agy"})
         common.emit_empty()
     sys.exit(0)

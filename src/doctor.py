@@ -889,6 +889,57 @@ def check_skills_index_sync(
     return True
 
 
+def _load_guard_metrics():
+    """Import src/guard_metrics.py under single module identity."""
+    src_dir = str(REPO_ROOT / "src")
+    added = False
+    if src_dir not in sys.path:
+        sys.path.insert(0, src_dir)
+        added = True
+    try:
+        import guard_metrics
+
+        return guard_metrics
+    finally:
+        if added and sys.path and sys.path[0] == src_dir:
+            sys.path.pop(0)
+
+
+def check_guard_metrics(log_path: Path | None = None, window_days: int = 7) -> bool:
+    """Read-only guard fire-rate and fail-open check (T-978)."""
+    try:
+        gm = _load_guard_metrics()
+        report = gm.aggregate_guard_events(log_path=log_path, window_days=window_days)
+    except Exception as e:
+        print(f"WARN  guard-metrics  Could not evaluate guard metrics: {e}")
+        return True
+
+    if not report["exists"]:
+        print(f"WARN  guard-metrics  Log file not found: {report['log_path']} (no guard events recorded yet)")
+        return True
+
+    anomalies = report.get("anomalies") or []
+    if anomalies:
+        desc = "; ".join(f"{a['guard']}={a['detail']}" for a in anomalies)
+        print(
+            f"WARN  guard-metrics  {report['total_fail_open']} fail-open event(s) in last {window_days}d "
+            f"({desc})"
+        )
+        return True
+
+    corrupt = report.get("corrupt_lines", 0)
+    if report["total_events"] == 0 and corrupt > 0:
+        print(f"WARN  guard-metrics  0 valid events and {corrupt} corrupt line(s) in {report['log_path']}")
+        return True
+
+    suffix = f" ({corrupt} corrupt line(s) skipped)" if corrupt else ""
+    print(
+        f"OK  guard-metrics  {report['total_events']} event(s) across {len(report['guards'])} guard(s) "
+        f"in last {window_days}d, 0 fail-open{suffix}"
+    )
+    return True
+
+
 class CaptureOutput:
     def __init__(self):
         self.ok = 0
@@ -936,6 +987,7 @@ def main():
         check_installed_only_skills()
         check_constitution_branch()
         check_skills_index_sync()
+        check_guard_metrics()
     finally:
         sys.stdout = orig_stdout
         

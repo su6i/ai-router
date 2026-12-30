@@ -156,7 +156,8 @@ def maybe_snapshot_repo(payload: dict[str, Any]) -> None:
             )
             ahead_s = ahead.stdout.strip() if ahead.returncode == 0 else "-"
             behind_s = behind.stdout.strip() if behind.returncode == 0 else "-"
-        except Exception:
+        except Exception as exc:
+            common.log_guard_event("agy_stop_ops", "fail_open", "snapshot_git_failed", error=exc, extra={"runtime": "agy"})
             return
         fingerprint = f"{git_root}|{branch}|{last}|{dirty}|{ahead_s}|{behind_s}"
         block = (
@@ -252,7 +253,8 @@ def maybe_commit_digest_backstop(payload: dict[str, Any]) -> None:
         if proc.returncode != 0 or not proc.stdout.strip().isdigit():
             return
         last_commit = int(proc.stdout.strip())
-    except Exception:
+    except Exception as exc:
+        common.log_guard_event("agy_stop_ops", "fail_open", "commit_digest_backstop_git_failed", error=exc, extra={"runtime": "agy"})
         return
     if (time.time() - last_commit) > 10800:
         return
@@ -314,6 +316,7 @@ def check_heavy_session_gate(payload: dict[str, Any]) -> str | None:
     if need and not once_marker.exists():
         once_marker.touch()
         joined = " + ".join(need)
+        common.log_guard_event("agy_session_save_gate", "block", "heavy_session_unsaved", extra={"runtime": "agy", "repo": slug})
         return (
             f"قانون صفر: سشن سنگین است ({tsize // 1000}KB) ولی این فایل(ها) از شروع سشن آپدیت نشده‌اند: {joined}. "
             "قبل از پیام پایانی خلاصه‌ی curated را در SESSION.md (و در صورت وجود architect-memory.md) ذخیره کن، بعد تمام کن."
@@ -341,6 +344,7 @@ def check_heavy_session_gate(payload: dict[str, Any]) -> str | None:
         size_marker.write_text(str(tsize), encoding="utf-8")
     except OSError:
         pass
+    common.log_guard_event("agy_session_save_gate", "pass", "session_up_to_date_or_already_warned", extra={"runtime": "agy", "repo": slug})
     return None
 
 
@@ -417,6 +421,7 @@ def main() -> None:
 if __name__ == "__main__":
     try:
         main()
-    except Exception:
+    except Exception as exc:
+        common.log_guard_event("agy_stop_ops", "fail_open", "unhandled_exception", error=exc, extra={"runtime": "agy"})
         common.emit_empty()
     sys.exit(0)

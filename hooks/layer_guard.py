@@ -38,6 +38,15 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+_HOOKS_DIR = str(Path(__file__).resolve().parent)
+if _HOOKS_DIR not in sys.path:
+    sys.path.insert(0, _HOOKS_DIR)
+try:
+    from guard_log import log_guard_event
+except Exception:
+    def log_guard_event(*_args, **_kwargs) -> None:
+        pass
+
 LOG_PATH = Path.home() / ".local/share/agent-projects/_memory/logs/layer-guard.jsonl"
 
 GUARDED_TOOLS = {
@@ -105,7 +114,8 @@ def _load_policy() -> dict:
         if not isinstance(merged["probe_cache_ttl_s"], (int, float)) or merged["probe_cache_ttl_s"] < 0:
             merged["probe_cache_ttl_s"] = DEFAULT_POLICY["probe_cache_ttl_s"]
         return merged
-    except Exception:
+    except Exception as exc:
+        log_guard_event("layer_guard", "fail_open", "policy_load_failed", error=exc)
         return dict(DEFAULT_POLICY)
 
 
@@ -163,7 +173,8 @@ def _check_l1_exhausted(policy: dict) -> tuple[bool, dict | None]:
                 "resets_in": item.get("resets_in"),
             })
         return True, {"probed_at": probed_at_str, "down_rungs": down_rungs}
-    except Exception:
+    except Exception as exc:
+        log_guard_event("layer_guard", "fail_open", "quota_probe_read_failed", error=exc)
         return False, None
 
 
@@ -185,7 +196,8 @@ def _is_layer2(payload: dict) -> bool:
 def main() -> None:
     try:
         payload = json.load(sys.stdin)
-    except Exception:
+    except Exception as exc:
+        log_guard_event("layer_guard", "fail_open", "invalid_stdin_json", error=exc)
         return  # fail-open
 
     tool = payload.get("tool_name") or ""
@@ -206,10 +218,12 @@ def main() -> None:
 
     if _is_layer2(payload):
         _log({**base_log, "decision": "allow"})
+        log_guard_event("layer_guard", "pass", "layer2_exempt", extra={"tool": tool})
         return
 
     if not policy.get("enforce_layer2", True):
         _log({**base_log, "decision": "allow", "reason": "enforce_layer2=false"})
+        log_guard_event("layer_guard", "pass", "enforce_layer2=false", extra={"tool": tool})
         return
 
     if policy.get("allow_architect_as_reviewer_when_l1_exhausted", True):
@@ -226,6 +240,7 @@ def main() -> None:
                 f"{evidence['probed_at']})."
             )
             _log({**base_log, "decision": "allow_l1_exhausted", "evidence": evidence})
+            log_guard_event("layer_guard", "warn", "l1_exhausted_permit_with_warning", extra={"tool": tool})
             print(
                 json.dumps(
                     {
@@ -240,6 +255,7 @@ def main() -> None:
             return
 
     _log({**base_log, "decision": "deny"})
+    log_guard_event("layer_guard", "block", "direct_top_level_call", extra={"tool": tool})
     reason = REASON_TEMPLATE.format(tool=tool, layer2_model=policy["layer2_model"])
     print(
         json.dumps(
@@ -257,6 +273,6 @@ def main() -> None:
 if __name__ == "__main__":
     try:
         main()
-    except Exception:
-        pass  # fail-open
+    except Exception as exc:
+        log_guard_event("layer_guard", "fail_open", "unhandled_exception", error=exc)
     sys.exit(0)

@@ -150,8 +150,8 @@ def _rag_brief(cwd: str, transcript_path: str) -> str:
             if ctx and "Fallback sources" in ctx:
                 return ctx[:RAG_CAP]
             return ctx[:RAG_CAP]
-    except Exception:
-        pass
+    except Exception as exc:
+        common.log_guard_event("agy_session_start", "fail_open", "rag_brief_failed", error=exc, extra={"runtime": "agy"})
     return ""
 
 
@@ -171,8 +171,8 @@ def _id_alloc_warning() -> str:
         )
         if res.returncode != 0 and res.stdout.strip():
             return f"## ID Allocator Warning\n{res.stdout.strip()[:400]}"
-    except Exception:
-        pass
+    except Exception as exc:
+        common.log_guard_event("agy_session_start", "fail_open", "id_alloc_check_failed", error=exc, extra={"runtime": "agy"})
     return ""
 
 
@@ -243,7 +243,8 @@ def main() -> None:
     transcript_path = common.get_transcript_path(payload)
     try:
         ctx = build_context(cwd, transcript_path)
-    except Exception:
+    except Exception as exc:
+        common.log_guard_event("agy_session_start", "fail_open", "build_context_failed", error=exc, extra={"runtime": "agy"})
         ctx = ""
 
     if ctx:
@@ -255,6 +256,7 @@ def main() -> None:
 if __name__ == "__main__":
     try:
         main()
-    except Exception:
+    except Exception as exc:
+        common.log_guard_event("agy_session_start", "fail_open", "unhandled_exception", error=exc, extra={"runtime": "agy"})
         common.emit_empty()
     sys.exit(0)

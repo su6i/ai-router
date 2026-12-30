@@ -14,6 +14,15 @@ import tempfile
 import re
 from pathlib import Path
 
+_HOOKS_DIR = str(Path(__file__).resolve().parent)
+if _HOOKS_DIR not in sys.path:
+    sys.path.insert(0, _HOOKS_DIR)
+try:
+    from guard_log import log_guard_event
+except Exception:
+    def log_guard_event(*_args, **_kwargs) -> None:
+        pass
+
 REASON = (
     "router-only workers: you are launching a headless worker directly via Bash. "
     "All headless workers (agy print, codewhale) must be routed through the router door "
@@ -30,7 +39,8 @@ def _state_dir(session_id: str) -> Path:
 def main() -> None:
     try:
         payload = json.load(sys.stdin)
-    except Exception:
+    except Exception as exc:
+        log_guard_event("worker_channel_nudge", "fail_open", "invalid_stdin_json", error=exc)
         return  # fail-open
 
     tool_name = payload.get("tool_name", "")
@@ -55,16 +65,19 @@ def main() -> None:
             is_codewhale_exec = True
 
     if not (is_agy_headless or is_codewhale_exec):
+        log_guard_event("worker_channel_nudge", "pass", "not_headless_worker", extra={"tool": tool_name})
         return
 
     session_id = payload.get("session_id", "")
     
     marker = _state_dir(session_id) / hashlib.sha256(command.encode()).hexdigest()
     if marker.exists():
+        log_guard_event("worker_channel_nudge", "pass", "second_attempt", extra={"tool": tool_name})
         return  # second attempt passes
         
     marker.touch()
 
+    log_guard_event("worker_channel_nudge", "block", "direct_headless_worker", extra={"tool": tool_name})
     print(json.dumps({
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
@@ -74,4 +87,8 @@ def main() -> None:
     }))
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as exc:
+        log_guard_event("worker_channel_nudge", "fail_open", "unhandled_exception", error=exc)
+    sys.exit(0)

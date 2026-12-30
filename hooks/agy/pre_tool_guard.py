@@ -149,6 +149,7 @@ def check_workdir_guard(payload: dict[str, Any], target: str) -> str | None:
             or (len(parts) >= 3 and parts[1] == "wo" and parts[2].startswith("wo-") and parts[2].endswith(".md"))
             or (len(parts) >= 2 and parts[0] == "wo" and parts[1].startswith("wo-") and parts[1].endswith(".md"))
         ):
+            common.log_guard_event("agy_workdir_guard", "block", "wo_or_workspace_leak", extra={"runtime": "agy"})
             return (
                 f"⛔ نشت WO/workspace: «{norm_target}» داخل working-tree ِ مخزن است. "
                 f"WOها، گزارش‌ها و فایل‌های workspace فقط در vault نوشته می‌شوند: "
@@ -159,6 +160,7 @@ def check_workdir_guard(payload: dict[str, Any], target: str) -> str | None:
     # Manager WO misplacement guard (D-029)
     wrong_mgr_wo = os.path.join(vault_str, "@-github", "workspace", "wo") + os.sep
     if norm_target.startswith(wrong_mgr_wo) and os.path.basename(norm_target).startswith("wo-") and norm_target.endswith(".md"):
+        common.log_guard_event("agy_workdir_guard", "block", "manager_wo_misplaced", extra={"runtime": "agy"})
         return (
             f"⛔ مسیرِ غلطِ WO (D-029): «{norm_target}» زیرِ agent-projects/@-github/workspace/wo/ است. "
             f"مقصدِ درست طبق قانون ۰۷۰: {vault_str}/_memory/wo/wo-manager-NNNN-slug.md "
@@ -167,6 +169,7 @@ def check_workdir_guard(payload: dict[str, Any], target: str) -> str | None:
 
     # Cross-repo blast-radius check (manager-exempt)
     if os.environ.get("CLAUDE_AGENT_ROLE") == "manager" or os.environ.get("SU6I_AGENT_ROLE") == "manager":
+        common.log_guard_event("agy_workdir_guard", "pass", "manager_exempt", extra={"runtime": "agy"})
         return None
 
     cwd = os.path.abspath(common.get_cwd(payload))
@@ -183,11 +186,13 @@ def check_workdir_guard(payload: dict[str, Any], target: str) -> str | None:
         cur_repo = cur_root[len(gh_root) + 1 :].split(os.sep, 1)[0]
 
     if cur_repo and target_repo and target_repo != cur_repo:
+        common.log_guard_event("agy_workdir_guard", "block", "cross_repo_write", extra={"runtime": "agy", "repo": target_repo})
         return (
             f"⛔ گیت working-dir: این اجنت در مخزن «{cur_repo}» است و اجازه‌ی نوشتن در مخزن «{target_repo}» را ندارد. "
             "کار cross-repo فقط از طریق مدیر یا یک WO به معمار آن مخزن انجام می‌شود "
             "(کنارگذاشتن: SU6I_AGENT_ROLE=manager یا WORKDIR_GUARD=off)."
         )
+    common.log_guard_event("agy_workdir_guard", "pass", "same_repo", extra={"runtime": "agy", "repo": target_repo})
     return None
 
 
@@ -222,6 +227,7 @@ def check_delegate_nudge(payload: dict[str, Any], tool_name: str, args: dict[str
 
     n = _written_code_lines(tool_name, args)
     if n <= DELEGATE_LINE_THRESHOLD:
+        common.log_guard_event("agy_delegate_nudge", "pass", "under_threshold", extra={"runtime": "agy", "lines": n})
         return None
 
     cid = common.get_conversation_id(payload) or "nosession"
@@ -229,9 +235,11 @@ def check_delegate_nudge(payload: dict[str, Any], tool_name: str, args: dict[str
     state_dir.mkdir(parents=True, exist_ok=True)
     marker = state_dir / hashlib.sha256(os.path.abspath(target).encode()).hexdigest()
     if marker.exists():
+        common.log_guard_event("agy_delegate_nudge", "pass", "second_attempt", extra={"runtime": "agy", "lines": n})
         return None  # deliberate second attempt on the same file passes
     marker.touch()
 
+    common.log_guard_event("agy_delegate_nudge", "block", "first_large_code_write", extra={"runtime": "agy", "lines": n})
     return (
         f"delegation-first (Cost Routing): this is a {n}-line code write to {target} — "
         "routine implementation belongs to a weaker subagent, not the top-level strong architect.\n\n"
@@ -280,8 +288,10 @@ def check_layer_guard(payload: dict[str, Any], args: dict[str, Any]) -> str | No
         pass
 
     if allowed:
+        common.log_guard_event("agy_layer_guard", "pass", "weaker_subagent", extra={"runtime": "agy", "tool": f"ai-router:{mcp_tool}"})
         return None
 
+    common.log_guard_event("agy_layer_guard", "block", "direct_top_level_call", extra={"runtime": "agy", "tool": f"ai-router:{mcp_tool}"})
     return (
         f"rule 085 §Three-Layer Delegation: a top-level strong session may not call ai-router:{mcp_tool} directly.\n\n"
         "Do this instead:\n"
@@ -331,7 +341,9 @@ def check_ai_attribution(command: str) -> str | None:
         return None
     hits = [label for pat, label in AI_ATTRIBUTION_PATTERNS if pat.search(msg)]
     if not hits:
+        common.log_guard_event("agy_ai_attribution", "pass", "clean_commit_message", extra={"runtime": "agy"})
         return None
+    common.log_guard_event("agy_ai_attribution", "block", "ai_attribution_detected", extra={"runtime": "agy", "hits": hits})
     return (
         f"BLOCKED: this git commit message contains AI attribution ({', '.join(hits)}).\n"
         'Constitution rule 040-git: "No AI co-authorship — ever."\n'
@@ -358,9 +370,11 @@ def check_worker_channel(payload: dict[str, Any], command: str) -> str | None:
     state_dir.mkdir(parents=True, exist_ok=True)
     marker = state_dir / hashlib.sha256(cmd.encode()).hexdigest()
     if marker.exists():
+        common.log_guard_event("agy_worker_channel_nudge", "pass", "second_attempt", extra={"runtime": "agy"})
         return None
     marker.touch()
 
+    common.log_guard_event("agy_worker_channel_nudge", "block", "direct_headless_worker", extra={"runtime": "agy"})
     return (
         "router-only workers: you are launching a headless worker directly via run_command. "
         'Use invoke_subagent(TypeName="self", Model="Gemini Helium (Medium)", ...) or route through ai-router '
@@ -375,7 +389,8 @@ def _repo_has_chunks(repo_name: str | None) -> bool:
         return False
     try:
         import psycopg
-    except ImportError:
+    except ImportError as exc:
+        common.log_guard_event("agy_code_lookup_gate", "fail_open", "psycopg_import_error", error=exc, extra={"runtime": "agy", "repo": repo_name})
         return False
     try:
         src_dir = str(common.REPO_ROOT / "src")
@@ -391,7 +406,8 @@ def _repo_has_chunks(repo_name: str | None) -> bool:
             with conn.cursor() as cur:
                 cur.execute("SELECT 1 FROM code_chunks WHERE repo = %s LIMIT 1", (repo_name,))
                 return cur.fetchone() is not None
-    except Exception:
+    except Exception as exc:
+        common.log_guard_event("agy_code_lookup_gate", "fail_open", "repo_chunks_query_failed", error=exc, extra={"runtime": "agy", "repo": repo_name})
         return False
 
 
@@ -468,13 +484,21 @@ def check_code_lookup_read(payload: dict[str, Any], args: dict[str, Any]) -> str
     tp = common.get_transcript_path(payload)
     try:
         is_recent_write, has_recent_lookup = common.parse_recent_tools(tp, file_path, recent_n)
-    except Exception:
+    except Exception as exc:
+        common.log_guard_event("agy_code_lookup_gate", "fail_open", "transcript_parse_failed", error=exc, extra={"runtime": "agy", "tool": "read_file", "repo": repo_name})
         return None
     if is_recent_write or has_recent_lookup:
+        common.log_guard_event(
+            "agy_code_lookup_gate",
+            "pass",
+            "recently_written" if is_recent_write else "recent_code_lookup",
+            extra={"runtime": "agy", "tool": "read_file", "repo": repo_name},
+        )
         return None
 
     if not _repo_has_chunks(repo_name):
         _log_lookup_decision(repo_name, "read_file", file_path, "pass-empty-index")
+        common.log_guard_event("agy_code_lookup_gate", "pass", "empty_index", extra={"runtime": "agy", "tool": "read_file", "repo": repo_name})
         return None
 
     cid = common.get_conversation_id(payload) or "nosession"
@@ -483,10 +507,12 @@ def check_code_lookup_read(payload: dict[str, Any], args: dict[str, Any]) -> str
     marker = state_dir / hashlib.sha256(os.path.abspath(file_path).encode()).hexdigest()
     if marker.exists():
         _log_lookup_decision(repo_name, "read_file", file_path, "pass-second-attempt")
+        common.log_guard_event("agy_code_lookup_gate", "pass", "second_attempt", extra={"runtime": "agy", "tool": "read_file", "repo": repo_name})
         return None
     marker.touch()
 
     _log_lookup_decision(repo_name, "read_file", file_path, "block")
+    common.log_guard_event("agy_code_lookup_gate", "block", "missing_code_lookup", extra={"runtime": "agy", "tool": "read_file", "repo": repo_name})
     path_hint = os.path.dirname(file_path) or "."
     return (
         f"code_lookup gate: {file_path} is {size} bytes (over the {threshold}-byte threshold) "
@@ -519,13 +545,21 @@ def check_code_lookup_bash(payload: dict[str, Any], command: str) -> str | None:
     tp = common.get_transcript_path(payload)
     try:
         is_recent_write, has_recent_lookup = common.parse_recent_tools(tp, abs_target, recent_n)
-    except Exception:
+    except Exception as exc:
+        common.log_guard_event("agy_code_lookup_gate", "fail_open", "transcript_parse_failed", error=exc, extra={"runtime": "agy", "tool": "run_command", "repo": repo_name})
         return None
     if is_recent_write or has_recent_lookup:
+        common.log_guard_event(
+            "agy_code_lookup_gate",
+            "pass",
+            "recently_written" if is_recent_write else "recent_code_lookup",
+            extra={"runtime": "agy", "tool": "run_command", "repo": repo_name},
+        )
         return None
 
     if not _repo_has_chunks(repo_name):
         _log_lookup_decision(repo_name, "run_command", command, "pass-empty-index")
+        common.log_guard_event("agy_code_lookup_gate", "pass", "empty_index", extra={"runtime": "agy", "tool": "run_command", "repo": repo_name})
         return None
 
     cid = common.get_conversation_id(payload) or "nosession"
@@ -534,10 +568,12 @@ def check_code_lookup_bash(payload: dict[str, Any], command: str) -> str | None:
     marker = state_dir / hashlib.sha256(("run_command:" + command).encode()).hexdigest()
     if marker.exists():
         _log_lookup_decision(repo_name, "run_command", command, "pass-second-attempt")
+        common.log_guard_event("agy_code_lookup_gate", "pass", "second_attempt", extra={"runtime": "agy", "tool": "run_command", "repo": repo_name})
         return None
     marker.touch()
 
     _log_lookup_decision(repo_name, "run_command", command, "block")
+    common.log_guard_event("agy_code_lookup_gate", "block", "missing_code_lookup", extra={"runtime": "agy", "tool": "run_command", "repo": repo_name})
     return (
         f"code_lookup gate: this command reads/searches {abs_target} directly "
         f"and ai-router:code_lookup has not been called in the last {recent_n} tool calls.\n"
@@ -590,6 +626,7 @@ def main() -> None:
 if __name__ == "__main__":
     try:
         main()
-    except Exception:
+    except Exception as exc:
+        common.log_guard_event("agy_pre_tool_guard", "fail_open", "unhandled_exception", error=exc, extra={"runtime": "agy"})
         common.emit_empty()
     sys.exit(0)

@@ -21,6 +21,15 @@ VAULT = Path.home() / ".local" / "share" / "agent-projects"
 GH_ROOT = Path.home() / "@-github"
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 
+_HOOKS_DIR = str(Path(__file__).resolve().parent.parent)
+if _HOOKS_DIR not in sys.path:
+    sys.path.insert(0, _HOOKS_DIR)
+try:
+    from guard_log import log_guard_event
+except Exception:
+    def log_guard_event(*_args: Any, **_kwargs: Any) -> None:
+        pass
+
 TRANSCRIPT_TAIL_BYTES = 1_000_000
 
 WEAKER_MODEL_TOKENS = ("helium", "hydrogen", "flash", "lite", "mini", "haiku", "sonnet")
@@ -57,7 +66,8 @@ def read_payload() -> dict[str, Any]:
         raw = sys.stdin.read()
         data = json.loads(raw) if raw.strip() else {}
         return data if isinstance(data, dict) else {}
-    except Exception:
+    except Exception as exc:
+        log_guard_event("agy_common", "fail_open", "invalid_stdin_json", error=exc, extra={"runtime": "agy"})
         return {}
 
 
@@ -220,7 +230,8 @@ def get_context_tokens(transcript_path: str) -> int:
         return 0
     try:
         lines = read_tail_text(transcript_path, tail_bytes=500_000).splitlines()
-    except Exception:
+    except Exception as exc:
+        log_guard_event("agy_common", "fail_open", "transcript_read_failed", error=exc, extra={"runtime": "agy"})
         return 0
     for line in reversed(lines[-200:]):
         if not line.strip():

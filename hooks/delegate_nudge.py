@@ -23,6 +23,15 @@ import sys
 import tempfile
 from pathlib import Path
 
+_HOOKS_DIR = str(Path(__file__).resolve().parent)
+if _HOOKS_DIR not in sys.path:
+    sys.path.insert(0, _HOOKS_DIR)
+try:
+    from guard_log import log_guard_event
+except Exception:
+    def log_guard_event(*_args, **_kwargs) -> None:
+        pass
+
 THRESHOLD_LINES = 40
 
 CODE_SUFFIXES = {
@@ -61,7 +70,8 @@ def _new_code_lines(tool_name: str, tool_input: dict) -> int:
 def main() -> None:
     try:
         payload = json.load(sys.stdin)
-    except Exception:
+    except Exception as exc:
+        log_guard_event("delegate_nudge", "fail_open", "invalid_stdin_json", error=exc)
         return  # fail-open
 
     tool_name = payload.get("tool_name", "")
@@ -79,14 +89,17 @@ def main() -> None:
 
     n = _new_code_lines(tool_name, tool_input)
     if n <= THRESHOLD_LINES:
+        log_guard_event("delegate_nudge", "pass", "under_threshold", extra={"tool": tool_name, "lines": n})
         return
 
     marker = _state_dir(payload.get("session_id", "")) / hashlib.sha256(
         file_path.encode()).hexdigest()
     if marker.exists():
+        log_guard_event("delegate_nudge", "pass", "second_attempt", extra={"tool": tool_name, "lines": n})
         return  # second attempt on this file: architect insisted — allow
     marker.touch()
 
+    log_guard_event("delegate_nudge", "block", "first_large_code_write", extra={"tool": tool_name, "lines": n})
     print(json.dumps({
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
@@ -97,4 +110,8 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as exc:
+        log_guard_event("delegate_nudge", "fail_open", "unhandled_exception", error=exc)
+    sys.exit(0)

@@ -27,6 +27,15 @@ import sys
 import tempfile
 from pathlib import Path
 
+_HOOKS_DIR = str(Path(__file__).resolve().parent)
+if _HOOKS_DIR not in sys.path:
+    sys.path.insert(0, _HOOKS_DIR)
+try:
+    from guard_log import log_guard_event
+except Exception:
+    def log_guard_event(*_args, **_kwargs) -> None:
+        pass
+
 # PreToolUse runs synchronously in front of every Read call. A long session's
 # transcript can be tens of MB; parsing it top-to-bottom on every large Read
 # would add real, user-visible latency to routine tool calls. Recency only
@@ -108,7 +117,8 @@ def _repo_has_chunks(repo_name) -> bool:
             with conn.cursor() as cur:
                 cur.execute("SELECT 1 FROM code_chunks WHERE repo = %s LIMIT 1", (repo_name,))
                 return cur.fetchone() is not None
-    except Exception:
+    except Exception as exc:
+        log_guard_event("code_lookup_gate", "fail_open", "repo_chunks_query_failed", error=exc, extra={"repo": repo_name})
         return False
 
 GATED_BASH_UTILS = {"cat", "head", "tail", "sed", "grep", "rg", "ag", "find"}
@@ -221,24 +231,32 @@ def _handle_bash(payload) -> None:
     try:
         is_recently_written, has_recent_code_lookup = _parse_transcript(
             transcript_path, abs_target, recent_n, tail_bytes)
-    except Exception:
+    except Exception as exc:
+        log_guard_event("code_lookup_gate", "fail_open", "transcript_parse_failed", error=exc, extra={"tool": "Bash", "repo": repo_name})
         return
 
     if is_recently_written:
+        log_guard_event("code_lookup_gate", "pass", "recently_written", extra={"tool": "Bash", "repo": repo_name})
         return
 
     if has_recent_code_lookup:
+        log_guard_event("code_lookup_gate", "pass", "recent_code_lookup", extra={"tool": "Bash", "repo": repo_name})
         return
 
     if not _repo_has_chunks(repo_name):
         decision = "pass-gate-broken" if _last_check_was_broken else "pass-empty-index"
         _log_decision(repo_name, "Bash", command, decision)
+        if _last_check_was_broken:
+            log_guard_event("code_lookup_gate", "fail_open", "psycopg_import_error", error_type="ImportError", extra={"tool": "Bash", "repo": repo_name})
+        else:
+            log_guard_event("code_lookup_gate", "pass", "empty_index", extra={"tool": "Bash", "repo": repo_name})
         return
 
     session_id = payload.get("session_id", "")
     marker = _state_dir(session_id) / hashlib.sha256(("Bash:" + command).encode()).hexdigest()
     if marker.exists():
         _log_decision(repo_name, "Bash", command, "pass-second-attempt")
+        log_guard_event("code_lookup_gate", "pass", "second_attempt", extra={"tool": "Bash", "repo": repo_name})
         return
 
     marker.touch()
@@ -258,6 +276,7 @@ def _handle_bash(payload) -> None:
     )
 
     _log_decision(repo_name, "Bash", command, "block")
+    log_guard_event("code_lookup_gate", "block", "missing_code_lookup", extra={"tool": "Bash", "repo": repo_name})
     print(json.dumps({
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
@@ -351,7 +370,8 @@ def main() -> None:
 
     try:
         payload = json.load(sys.stdin)
-    except Exception:
+    except Exception as exc:
+        log_guard_event("code_lookup_gate", "fail_open", "invalid_stdin_json", error=exc)
         return
 
     tool_name = payload.get("tool_name")
@@ -370,7 +390,8 @@ def _handle_read(payload) -> None:
 
     try:
         size = os.path.getsize(file_path)
-    except Exception:
+    except Exception as exc:
+        log_guard_event("code_lookup_gate", "fail_open", "stat_failed", error=exc, extra={"tool": "Read"})
         return
 
     try:
@@ -397,25 +418,33 @@ def _handle_read(payload) -> None:
     try:
         is_recently_written, has_recent_code_lookup = _parse_transcript(
             transcript_path, file_path, recent_n, tail_bytes)
-    except Exception:
+    except Exception as exc:
+        log_guard_event("code_lookup_gate", "fail_open", "transcript_parse_failed", error=exc, extra={"tool": "Read"})
         return
 
     if is_recently_written:
+        log_guard_event("code_lookup_gate", "pass", "recently_written", extra={"tool": "Read"})
         return
 
     if has_recent_code_lookup:
+        log_guard_event("code_lookup_gate", "pass", "recent_code_lookup", extra={"tool": "Read"})
         return
 
     repo_name = _find_repo_name(file_path)
     if not _repo_has_chunks(repo_name):
         decision = "pass-gate-broken" if _last_check_was_broken else "pass-empty-index"
         _log_decision(repo_name, "Read", file_path, decision)
+        if _last_check_was_broken:
+            log_guard_event("code_lookup_gate", "fail_open", "psycopg_import_error", error_type="ImportError", extra={"tool": "Read", "repo": repo_name})
+        else:
+            log_guard_event("code_lookup_gate", "pass", "empty_index", extra={"tool": "Read", "repo": repo_name})
         return
 
     session_id = payload.get("session_id", "")
     marker = _state_dir(session_id) / hashlib.sha256(file_path.encode()).hexdigest()
     if marker.exists():
         _log_decision(repo_name, "Read", file_path, "pass-second-attempt")
+        log_guard_event("code_lookup_gate", "pass", "second_attempt", extra={"tool": "Read", "repo": repo_name})
         return
 
     marker.touch()
@@ -435,6 +464,7 @@ def _handle_read(payload) -> None:
     )
 
     _log_decision(repo_name, "Read", file_path, "block")
+    log_guard_event("code_lookup_gate", "block", "missing_code_lookup", extra={"tool": "Read", "repo": repo_name})
     print(json.dumps({
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
@@ -476,22 +506,29 @@ def _handle_grep_or_glob(payload, tool_name) -> None:
         # has_recent_code_lookup half of the shared helper is used.
         _is_recently_written, has_recent_code_lookup = _parse_transcript(
             transcript_path, "", recent_n, tail_bytes)
-    except Exception:
+    except Exception as exc:
+        log_guard_event("code_lookup_gate", "fail_open", "transcript_parse_failed", error=exc, extra={"tool": tool_name})
         return
 
     if has_recent_code_lookup:
+        log_guard_event("code_lookup_gate", "pass", "recent_code_lookup", extra={"tool": tool_name})
         return
 
     repo_name = _find_repo_name(os.path.join(search_dir, "x"))
     if not _repo_has_chunks(repo_name):
         decision = "pass-gate-broken" if _last_check_was_broken else "pass-empty-index"
         _log_decision(repo_name, tool_name, target_key, decision)
+        if _last_check_was_broken:
+            log_guard_event("code_lookup_gate", "fail_open", "psycopg_import_error", error_type="ImportError", extra={"tool": tool_name, "repo": repo_name})
+        else:
+            log_guard_event("code_lookup_gate", "pass", "empty_index", extra={"tool": tool_name, "repo": repo_name})
         return
 
     session_id = payload.get("session_id", "")
     marker = _state_dir(session_id) / hashlib.sha256(target_key.encode()).hexdigest()
     if marker.exists():
         _log_decision(repo_name, tool_name, target_key, "pass-second-attempt")
+        log_guard_event("code_lookup_gate", "pass", "second_attempt", extra={"tool": tool_name, "repo": repo_name})
         return
 
     marker.touch()
@@ -510,6 +547,7 @@ def _handle_grep_or_glob(payload, tool_name) -> None:
     )
 
     _log_decision(repo_name, tool_name, target_key, "block")
+    log_guard_event("code_lookup_gate", "block", "missing_code_lookup", extra={"tool": tool_name, "repo": repo_name})
     print(json.dumps({
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
@@ -519,4 +557,8 @@ def _handle_grep_or_glob(payload, tool_name) -> None:
     }))
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as exc:
+        log_guard_event("code_lookup_gate", "fail_open", "unhandled_exception", error=exc)
+    sys.exit(0)
