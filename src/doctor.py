@@ -103,6 +103,114 @@ def get_server_tools():
             tools.add(name)
     return tools
 
+def _classify_ai_router_entry(config_path: Path, scope: str, entry: dict) -> dict:
+    """Classify a single ai-router MCP registration entry without modifying anything."""
+    command = entry.get("command", "")
+    args = entry.get("args") if isinstance(entry.get("args"), list) else []
+    base = {
+        "config_path": str(config_path),
+        "scope": scope,
+        "command": command,
+        "args": args,
+    }
+    if not args or not isinstance(args[0], str) or not Path(args[0]).is_absolute():
+        return {**base, "status": "broken-relative", "detail": "server script path missing or not absolute"}
+
+    server_path = Path(args[0])
+    if not server_path.exists():
+        return {**base, "status": "broken-wrong-path", "detail": f"server script not found: {server_path}"}
+
+    venv_python = server_path.parent.parent / ".venv" / "bin" / "python"
+    if not venv_python.exists():
+        return {**base, "status": "broken-missing-venv", "detail": f"venv python missing: {venv_python}"}
+
+    if isinstance(command, str) and Path(command).is_absolute():
+        cmd_path = Path(command)
+        if cmd_path.exists() and cmd_path.resolve() == venv_python.resolve():
+            return {**base, "status": "ok-pinned", "detail": f"pinned to {venv_python}"}
+        if not cmd_path.exists():
+            return {**base, "status": "broken-wrong-path", "detail": f"command not found: {command}"}
+        return {**base, "status": "ok-reexec", "detail": f"command {command} will re-exec into {venv_python}"}
+
+    if command in ("python3", "python"):
+        return {**base, "status": "ok-reexec", "detail": f"bare {command!r} will re-exec into {venv_python}"}
+
+    return {**base, "status": "ok-reexec", "detail": f"command {command!r} relies on re-exec into {venv_python}"}
+
+
+def audit_mcp_registrations(
+    claude_json_path: Path | None = None,
+    mcp_json_paths: list[Path] | None = None,
+) -> list[dict]:
+    """Read-only audit of ai-router MCP registrations in Claude config files.
+
+    Inspects top-level ``mcpServers.ai-router`` and per-project
+    ``projects.<path>.mcpServers.ai-router`` in ``claude_json_path`` (defaults
+    to ``_get_claude_json_path()``), plus any project-level ``.mcp.json`` files
+    passed in ``mcp_json_paths``. Never writes to any file.
+    """
+    results: list[dict] = []
+    targets: list[tuple[Path, bool]] = []
+    cj = claude_json_path if claude_json_path is not None else _get_claude_json_path()
+    if cj.exists():
+        targets.append((cj, True))
+    for mp in mcp_json_paths or []:
+        if mp.exists():
+            targets.append((mp, False))
+
+    for cfg_path, check_projects in targets:
+        try:
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except Exception as e:
+            results.append({
+                "config_path": str(cfg_path),
+                "scope": "file",
+                "command": "",
+                "args": [],
+                "status": "invalid-json",
+                "detail": str(e),
+            })
+            continue
+        if not isinstance(data, dict):
+            continue
+        top = data.get("mcpServers")
+        if isinstance(top, dict) and isinstance(top.get("ai-router"), dict):
+            results.append(_classify_ai_router_entry(cfg_path, "user", top["ai-router"]))
+        if check_projects and isinstance(data.get("projects"), dict):
+            for proj_key, proj_val in data["projects"].items():
+                if not isinstance(proj_val, dict):
+                    continue
+                p_servers = proj_val.get("mcpServers")
+                if isinstance(p_servers, dict) and isinstance(p_servers.get("ai-router"), dict):
+                    results.append(
+                        _classify_ai_router_entry(cfg_path, f"project:{proj_key}", p_servers["ai-router"])
+                    )
+    return results
+
+
+def check_mcp_registrations_audit(
+    claude_json_path: Path | None = None,
+    mcp_json_paths: list[Path] | None = None,
+) -> bool:
+    """Print read-only audit status for every discovered ai-router MCP registration."""
+    entries = audit_mcp_registrations(
+        claude_json_path=claude_json_path,
+        mcp_json_paths=mcp_json_paths,
+    )
+    if not entries:
+        print("WARN  mcp-registration-audit  No ai-router MCP registrations found")
+        return True
+    ok = True
+    for e in entries:
+        status = e["status"]
+        if status.startswith("ok-"):
+            print(f"OK  mcp-registration-audit  {e['config_path']} [{e['scope']}] {status}: {e['detail']}")
+        else:
+            ok = False
+            print(f"FAIL  mcp-registration-audit  {e['config_path']} [{e['scope']}] {status}: {e['detail']}")
+    return ok
+
+
 def check_mcp_registration():
     p = _get_claude_json_path()
     if not p.exists():
@@ -816,6 +924,7 @@ def main():
     
     try:
         check_mcp_registration()
+        check_mcp_registrations_audit()
         check_mcp_handshake()
         check_hooks_exist()
         check_hooks_sync(fix=args.fix)

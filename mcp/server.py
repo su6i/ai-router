@@ -277,6 +277,16 @@ TOOLS = [
         },
     },
     {
+        "name": "rag_status",
+        "description": ("Return per-collection RAG freshness/health counts and timestamps "
+                         "alongside this MCP server's version and running Python interpreter "
+                         "path, so a single call answers both store health and process health."),
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+        },
+    },
+    {
         "name": "send_note",
         "description": "Send a note to another agent's inbox.",
         "inputSchema": {
@@ -368,6 +378,20 @@ TOOLS = [
 
 def _text_result(text: str, is_error: bool = False) -> dict:
     return {"content": [{"type": "text", "text": text}], "isError": is_error}
+
+
+def _server_trailer() -> str:
+    """Short version/interpreter trailer appended to RAG tool results (D5)."""
+    return f"\n\n[{SERVER_NAME} v{SERVER_VERSION} · python={sys.executable}]"
+
+
+def _with_server_trailer(result: dict) -> dict:
+    """Append the version/interpreter trailer to text blocks in a tool result."""
+    trailer = _server_trailer()
+    for block in result.get("content", []):
+        if block.get("type") == "text":
+            block["text"] = block["text"] + trailer
+    return result
 
 
 def _rpc_result(id_, result: dict) -> dict:
@@ -531,7 +555,7 @@ def handle_rules_lookup(args: dict) -> dict:
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
         index_mod.cmd_search(a)
-    return _text_result(out.getvalue())
+    return _with_server_trailer(_text_result(out.getvalue()))
 
 
 def handle_code_lookup(args: dict) -> dict:
@@ -544,19 +568,44 @@ def handle_code_lookup(args: dict) -> dict:
 
     import code_index as ci
 
+    path_prefix = args.get("path_prefix", "")
     class Args:
         pass
     a = Args()
     a.query = query
     a.k = k
     a.graph = bool(args.get("graph"))
-    a.repo = args.get("path_prefix", "")
+    a.repo = path_prefix
     a.all_repos = bool(args.get("all_repos"))
 
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
         ci.cmd_search(a, repo=args.get("repo") or None)
-    return _text_result(out.getvalue())
+    text = out.getvalue()
+    if path_prefix and not text.strip():
+        try:
+            indexed = ci.list_indexed_repos()
+        except Exception:  # noqa: BLE001 — diagnostic fallback only
+            indexed = []
+        repos_str = ", ".join(indexed) if indexed else "(none)"
+        text = (
+            f"No matches: path_prefix {path_prefix!r} matches no indexed repo; "
+            f"indexed repos are: {repos_str}"
+        )
+    return _with_server_trailer(_text_result(text))
+
+
+def handle_rag_status(args: dict) -> dict:
+    import rag_ingest
+
+    freshness = rag_ingest.rag_freshness()
+    payload = {
+        "server_name": SERVER_NAME,
+        "server_version": SERVER_VERSION,
+        "interpreter": sys.executable,
+        "collections": freshness,
+    }
+    return _with_server_trailer(_text_result(json.dumps(payload, indent=2)))
 
 
 
@@ -639,6 +688,7 @@ TOOL_HANDLERS = {
     "delegate_agent": handle_delegate_agent,
     "rules_lookup": handle_rules_lookup,
     "code_lookup": handle_code_lookup,
+    "rag_status": handle_rag_status,
     "send_note": handle_send_note,
     "list_notes": handle_list_notes,
     "route_task": handle_route_task,

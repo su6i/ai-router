@@ -175,7 +175,7 @@ def test_tools_list_exposes_exactly_tools(server_proc):
     tools = resp["result"]["tools"]
     names = {t["name"] for t in tools}
     assert names == {"delegate_research", "delegate_worker", "delegate_agent", "rules_lookup", "code_lookup",
-                      "send_note", "list_notes", "route_task", "send_to_owner", "dashboard_push"}
+                      "rag_status", "send_note", "list_notes", "route_task", "send_to_owner", "dashboard_push"}
 
     research = next(t for t in tools if t["name"] == "delegate_research")
     assert set(research["inputSchema"]["properties"]) == {
@@ -634,3 +634,107 @@ def test_module_not_found_names_interpreter_and_fix(monkeypatch):
     msg = resp["error"]["message"]
     assert sys.executable in msg
     assert "Fix:" in msg or ".venv" in msg
+
+
+def test_rag_status_returns_freshness_and_trailer(monkeypatch):
+    if str(SRC_DIR) not in sys.path:
+        sys.path.insert(0, str(SRC_DIR))
+    if str(MCP_DIR) not in sys.path:
+        sys.path.insert(0, str(MCP_DIR))
+    import rag_ingest
+    import server
+
+    fake_freshness = {
+        "rules": {"last_ingest": "2026-09-09T00:00:00+00:00", "status": "ok", "last_error": None, "docs": 12, "chunks": 48, "stale": False},
+        "skills": {"last_ingest": "2026-09-09T00:00:00+00:00", "status": "ok", "last_error": None, "docs": 5, "chunks": 20, "stale": False},
+        "sessions": {"last_ingest": None, "status": "failed", "last_error": "Never ingested", "docs": 0, "chunks": 0, "stale": True},
+        "code": {"last_ingest": "2026-09-09T00:00:00+00:00", "status": "ok", "last_error": None, "docs": 100, "chunks": 500, "stale": False},
+    }
+    monkeypatch.setattr(rag_ingest, "rag_freshness", lambda: fake_freshness)
+
+    res = server.handle_rag_status({})
+    assert res["isError"] is False
+    text = res["content"][0]["text"]
+    assert f"v{server.SERVER_VERSION}" in text
+    assert sys.executable in text
+    body = text.rsplit("\n\n[", 1)[0]
+    parsed = json.loads(body)
+    assert parsed["interpreter"] == sys.executable
+    assert parsed["server_version"] == server.SERVER_VERSION
+    assert parsed["collections"]["code"]["chunks"] == 500
+    assert parsed["collections"]["sessions"]["stale"] is True
+
+
+def test_code_lookup_path_prefix_non_match_lists_indexed_repos(monkeypatch):
+    if str(SRC_DIR) not in sys.path:
+        sys.path.insert(0, str(SRC_DIR))
+    if str(MCP_DIR) not in sys.path:
+        sys.path.insert(0, str(MCP_DIR))
+    import code_index as ci
+    import server
+
+    monkeypatch.setattr(ci, "cmd_search", lambda args, repo=None: None)
+    monkeypatch.setattr(ci, "list_indexed_repos", lambda: ["Arix", "ai-router", "parsi-rtl"])
+
+    res = server.handle_code_lookup({"query": "foo", "path_prefix": "does-not-exist/"})
+    text = res["content"][0]["text"]
+    assert "path_prefix" in text
+    assert "matches no indexed repo" in text
+    assert "indexed repos are: Arix, ai-router, parsi-rtl" in text
+    assert f"v{server.SERVER_VERSION}" in text
+    assert sys.executable in text
+
+
+def test_code_lookup_and_rules_lookup_include_server_trailer(monkeypatch):
+    if str(SRC_DIR) not in sys.path:
+        sys.path.insert(0, str(SRC_DIR))
+    if str(MCP_DIR) not in sys.path:
+        sys.path.insert(0, str(MCP_DIR))
+    import code_index as ci
+    import rules_index as ri
+    import server
+
+    def fake_code_search(args, repo=None):
+        print("src/foo.py:1-5 [foo]\ndef foo(): pass")
+
+    def fake_rules_search(args):
+        print("000-core.md:1-10\ncore rule")
+
+    monkeypatch.setattr(ci, "cmd_search", fake_code_search)
+    monkeypatch.setattr(ri, "cmd_search", fake_rules_search)
+
+    code_res = server.handle_code_lookup({"query": "foo"})
+    code_text = code_res["content"][0]["text"]
+    assert "src/foo.py:1-5 [foo]" in code_text
+    assert f"v{server.SERVER_VERSION}" in code_text
+    assert sys.executable in code_text
+
+    rules_res = server.handle_rules_lookup({"query": "core", "collection": "rules"})
+    rules_text = rules_res["content"][0]["text"]
+    assert "000-core.md:1-10" in rules_text
+    assert f"v{server.SERVER_VERSION}" in rules_text
+    assert sys.executable in rules_text
+
+
+def test_code_lookup_with_path_prefix_non_empty_result_no_false_non_match(monkeypatch):
+    if str(SRC_DIR) not in sys.path:
+        sys.path.insert(0, str(SRC_DIR))
+    if str(MCP_DIR) not in sys.path:
+        sys.path.insert(0, str(MCP_DIR))
+    import code_index as ci
+    import server
+
+    def fake_code_search(args, repo=None):
+        print("src/a.py:1-3 [a]\ndef a(): pass")
+
+    def fail_list_repos():
+        raise AssertionError("list_indexed_repos must not be called when results exist")
+
+    monkeypatch.setattr(ci, "cmd_search", fake_code_search)
+    monkeypatch.setattr(ci, "list_indexed_repos", fail_list_repos)
+
+    res = server.handle_code_lookup({"query": "a", "path_prefix": "src/"})
+    text = res["content"][0]["text"]
+    assert "src/a.py:1-3 [a]" in text
+    assert "matches no indexed repo" not in text
+    assert f"v{server.SERVER_VERSION}" in text

@@ -207,6 +207,13 @@ The in-repo fix above makes the system correct either way, but pointing both lau
 - `~/.claude.json`, `mcpServers.ai-router.command`: change `"python3"` to `"/Users/su6i/@-github/ai-router/.venv/bin/python"` (args unchanged: `["/Users/su6i/@-github/ai-router/mcp/server.py"]`).
 - `~/.claude/settings.json`, both `PreToolUse` hook entries running `code_lookup_gate.py` (matchers `Read|Grep|Glob` and `Bash`): change `python3 "$f"` to `/Users/su6i/@-github/ai-router/.venv/bin/python "$f"` inside the existing `command` string (keep the `if [ -f "$f" ]; then ... ; else exit 0; fi` guard exactly as-is, only the interpreter changes).
 
+### RAG health, non-match feedback, version trailer, and registration audit (T-1008 / WO-0080)
+
+- **`rag_status` MCP tool (D3):** Calls `rag_ingest.rag_freshness()` and returns per-collection ingest counts, timestamps, staleness, and last errors alongside `server_name`, `server_version`, and `interpreter` (`sys.executable`), so one call reports both store health and process health.
+- **Explicit `path_prefix` non-match (D4):** When `code_lookup` (or `code_index.cmd_search`) receives a non-empty `path_prefix` that returns zero matches, it returns `"No matches: path_prefix '<prefix>' matches no indexed repo; indexed repos are: ..."` using `code_index.list_indexed_repos()` instead of an ambiguous empty result.
+- **Interpreter/version trailer (D5):** `code_lookup`, `rules_lookup`, and `rag_status` append `[ai-router-mcp v<SERVER_VERSION> · python=<sys.executable>]` to normal tool results so a stale server process is detectable without crashing or running `ps`.
+- **Read-only registration audit:** `src/doctor.py` exposes `audit_mcp_registrations(claude_json_path=..., mcp_json_paths=...)` and `check_mcp_registrations_audit(...)` to inspect user-level `mcpServers.ai-router`, per-project `projects.<path>.mcpServers.ai-router`, and any project `.mcp.json` files without mutating host configs. Entries are classified as `ok-pinned`, `ok-reexec`, `broken-missing-venv`, `broken-wrong-path`, `broken-relative`, or `invalid-json`.
+
 ## When it pays off
 
 Honest economics (carried over from the wo-0012 appendix): code retrieval

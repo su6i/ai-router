@@ -876,6 +876,7 @@ discover and use cheap delegation mid-task without anyone remembering to ask.
 | **`delegate_agent`** | Unknown files: multi-step find+fix, exploration | from `router_defaults.json` — `gemini-helium-medium` | Wraps `agy` headless or `codewhale exec`. Returns a short summary. |
 | **`send_to_owner`** | Delivery of files directly to owner's Telegram | N/A | Bypasses context limits, useful for final WO deliverables. |
 | **`dashboard_push`** | Refresh the two pinned Telegram dashboards | N/A | Edits in place; returns a short status line only, never the dashboard body. |
+| **`rag_status`** | Per-collection RAG freshness/health + server interpreter/version | N/A | Calls `rag_freshness()` and reports `server_version`, `interpreter`, and collection counts/timestamps. |
 
 ### Defaults are configuration, not code (D-233)
 

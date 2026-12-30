@@ -1275,6 +1275,21 @@ def search_chunks(
     return out
 
 
+def list_indexed_repos() -> list[str]:
+    """Return sorted distinct repo names currently indexed in code_chunks."""
+    load_env()
+    dsn = os.environ.get("POSTGRES_DSN")
+    if not dsn:
+        return []
+    try:
+        with psycopg.connect(dsn) as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT DISTINCT repo FROM code_chunks ORDER BY repo")
+                return [row[0] for row in cur.fetchall() if row and row[0]]
+    except psycopg.OperationalError:
+        return []
+
+
 def cmd_search(args, repo: str | None = None):
     load_env()
     all_repos = getattr(args, "all_repos", False)
@@ -1313,6 +1328,15 @@ def cmd_search(args, repo: str | None = None):
         graph=args.graph,
         mode=getattr(args, "mode", "dense"),
     )
+
+    if not hits and args.repo:
+        indexed = list_indexed_repos()
+        repos_str = ", ".join(indexed) if indexed else "(none)"
+        print(
+            f"No matches: path_prefix {args.repo!r} matches no indexed repo; "
+            f"indexed repos are: {repos_str}"
+        )
+        return
 
     out = []
     total_chars = 0

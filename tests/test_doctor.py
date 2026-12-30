@@ -521,3 +521,88 @@ def test_check_skills_index_sync(tmp_path, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert out.startswith("FAIL  skills-index-sync")
     assert "(1) != source skill files (3)" in out
+
+
+def test_audit_mcp_registrations_classifies_all_states(tmp_path, capsys):
+    # Create a fake repo with mcp/server.py and .venv/bin/python
+    repo_ok = tmp_path / "repo_ok"
+    server_ok = repo_ok / "mcp" / "server.py"
+    venv_ok = repo_ok / ".venv" / "bin" / "python"
+    server_ok.parent.mkdir(parents=True)
+    venv_ok.parent.mkdir(parents=True)
+    server_ok.write_text("# stub\n")
+    venv_ok.write_text("# stub\n")
+
+    # Create a fake repo with mcp/server.py but NO .venv
+    repo_no_venv = tmp_path / "repo_no_venv"
+    server_no_venv = repo_no_venv / "mcp" / "server.py"
+    server_no_venv.parent.mkdir(parents=True)
+    server_no_venv.write_text("# stub\n")
+
+    claude_json = tmp_path / "claude.json"
+    claude_json.write_text(json.dumps({
+        "mcpServers": {
+            "ai-router": {"type": "stdio", "command": str(venv_ok), "args": [str(server_ok)]}
+        },
+        "projects": {
+            "/proj/reexec": {
+                "mcpServers": {
+                    "ai-router": {"type": "stdio", "command": "python3", "args": [str(server_ok)]}
+                }
+            },
+            "/proj/novenv": {
+                "mcpServers": {
+                    "ai-router": {"type": "stdio", "command": "python3", "args": [str(server_no_venv)]}
+                }
+            },
+            "/proj/relative": {
+                "mcpServers": {
+                    "ai-router": {"type": "stdio", "command": "python3", "args": ["mcp/server.py"]}
+                }
+            },
+        },
+    }))
+
+    mcp_json = tmp_path / ".mcp.json"
+    mcp_json.write_text(json.dumps({
+        "mcpServers": {
+            "ai-router": {
+                "type": "stdio",
+                "command": "python3",
+                "args": [str(tmp_path / "missing" / "mcp" / "server.py")],
+            }
+        }
+    }))
+
+    bad_json = tmp_path / "bad.mcp.json"
+    bad_json.write_text("{not valid json")
+
+    entries = doctor.audit_mcp_registrations(
+        claude_json_path=claude_json,
+        mcp_json_paths=[mcp_json, bad_json],
+    )
+    by_key = {(Path(e["config_path"]).name, e["scope"]): e["status"] for e in entries}
+    assert by_key[("claude.json", "user")] == "ok-pinned"
+    assert by_key[("claude.json", "project:/proj/reexec")] == "ok-reexec"
+    assert by_key[("claude.json", "project:/proj/novenv")] == "broken-missing-venv"
+    assert by_key[("claude.json", "project:/proj/relative")] == "broken-relative"
+    assert by_key[(".mcp.json", "user")] == "broken-wrong-path"
+    assert by_key[("bad.mcp.json", "file")] == "invalid-json"
+
+    # check_mcp_registrations_audit fails when broken/invalid entries exist
+    assert not doctor.check_mcp_registrations_audit(
+        claude_json_path=claude_json,
+        mcp_json_paths=[mcp_json, bad_json],
+    )
+    out = capsys.readouterr().out
+    assert "OK  mcp-registration-audit" in out
+    assert "FAIL  mcp-registration-audit" in out
+
+    # Clean config passes
+    clean_json = tmp_path / "clean.json"
+    clean_json.write_text(json.dumps({
+        "mcpServers": {
+            "ai-router": {"type": "stdio", "command": str(venv_ok), "args": [str(server_ok)]}
+        }
+    }))
+    assert doctor.check_mcp_registrations_audit(claude_json_path=clean_json, mcp_json_paths=[])
