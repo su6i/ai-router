@@ -157,3 +157,175 @@ def test_zwnj_guard_script_importable_as_module():
         capture_output=True, text=True,
     )
     assert result.returncode == 0, result.stderr
+
+
+def _setup_worker_env(tmp_path, monkeypatch):
+    """Configure isolated audit/models/env for host-independent worker_delegate tests."""
+    audit = tmp_path / "audit.log"
+    monkeypatch.setattr(d, "AUDIT", audit)
+    monkeypatch.setattr(d, "check_budget", lambda *a, **kw: None)
+    monkeypatch.setattr(d, "project_info", lambda: ("test-proj", "deadbeef"))
+    monkeypatch.setenv("TEST_ZWNJ_KEY", "fake-key")
+    monkeypatch.setitem(d.MODELS, "test-zwnj-gemini", {
+        "provider": "gemini",
+        "api": "gemini-test",
+        "key": "TEST_ZWNJ_KEY",
+        "cin": 0.0,
+        "cout": 0.0,
+        "quota_channel": "test-zwnj",
+    })
+
+
+def _fake_caller(responses):
+    it = iter(responses)
+
+    def _call(_spec, _key, _history, _system, max_output_tokens=8192):
+        return next(it), "gemini-test", "req-1", 10, 10, 0, 0
+
+    return _call
+
+
+def test_check_texts_reused_directly():
+    zwnj_guard = d._load_zwnj_guard()
+    rc, receipt, regs = zwnj_guard.check_texts([
+        ("dropped.py", SAMPLE_TEXT, SAMPLE_TEXT.replace(ZWNJ, " ")),
+        ("kept.py", SAMPLE_TEXT, SAMPLE_TEXT + f" می{ZWNJ}رود"),
+        ("english.py", "hello world\n", "hello again\n"),
+        ("new_file.py", None, SAMPLE_TEXT),
+        ("deleted.py", SAMPLE_TEXT, None),
+    ])
+    assert rc == 1
+    assert regs == [("dropped.py", SAMPLE_ZWNJ_COUNT, 0)]
+    assert receipt == [
+        ("dropped.py", SAMPLE_ZWNJ_COUNT, 0),
+        ("kept.py", SAMPLE_ZWNJ_COUNT, SAMPLE_ZWNJ_COUNT + 1),
+    ]
+
+
+def test_builtin_zwnj_guard_flags_dropped_zwnj_in_written_file(tmp_path, monkeypatch):
+    """Built-in check catches ZWNJ loss on a written file even without wo_guard.sh."""
+    _setup_worker_env(tmp_path, monkeypatch)
+    target = tmp_path / "fa_comment.py"
+    target.write_text(f"# {SAMPLE_TEXT}\n")
+
+    dropped = SAMPLE_TEXT.replace(ZWNJ, " ")
+    response = (
+        "===FILE: fa_comment.py===\n"
+        f"# {dropped}\n"
+        "===END FILE===\n"
+        "===SUMMARY===\n"
+        "updated comment\n"
+        "===END SUMMARY===\n"
+    )
+    monkeypatch.setattr(d, "call_gemini", _fake_caller([response]))
+
+    out = d.worker_delegate(
+        "tweak comment", "test-zwnj-gemini",
+        files_arg="fa_comment.py", allow_write_arg="*.py",
+        verify_cmd="true", retries=0, project_root=tmp_path,
+    )
+    assert "ZWNJ WARNING" in out
+    assert f"fa_comment.py ({SAMPLE_ZWNJ_COUNT} -> 0, -{SAMPLE_ZWNJ_COUNT})" in out
+    assert "verify        : true → PASS" in out  # surfaced even when --verify passed
+
+
+def test_builtin_zwnj_guard_flags_dropped_zwnj_in_patched_file(tmp_path, monkeypatch):
+    """Built-in check catches ZWNJ loss on a patched file without wo_guard.sh."""
+    _setup_worker_env(tmp_path, monkeypatch)
+    target = tmp_path / "fa_patch.py"
+    old_line = f"# می{ZWNJ}خواهم نیم{ZWNJ}فاصله حفظ شود\n"
+    new_line = "# می خواهم نیم فاصله حفظ شود\n"
+    target.write_text(old_line)
+
+    response = (
+        "===PATCH: fa_patch.py===\n"
+        "===OLD===\n"
+        f"{old_line}"
+        "===NEW===\n"
+        f"{new_line}"
+        "===END PATCH===\n"
+        "===SUMMARY===\n"
+        "patched comment\n"
+        "===END SUMMARY===\n"
+    )
+    monkeypatch.setattr(d, "call_gemini", _fake_caller([response]))
+
+    out = d.worker_delegate(
+        "edit comment", "test-zwnj-gemini",
+        files_arg="fa_patch.py", allow_write_arg="*.py",
+        verify_cmd="true", retries=0, project_root=tmp_path,
+    )
+    assert "ZWNJ WARNING" in out
+    assert "fa_patch.py (2 -> 0, -2)" in out
+
+
+def test_builtin_zwnj_guard_no_false_positive_when_preserved(tmp_path, monkeypatch):
+    """Unchanged or increased ZWNJ counts must NOT trigger a warning."""
+    _setup_worker_env(tmp_path, monkeypatch)
+    target = tmp_path / "fa_ok.py"
+    original = f"# {SAMPLE_TEXT}\n"
+    target.write_text(original)
+
+    response = (
+        "===PATCH: fa_ok.py===\n"
+        "===OLD===\n"
+        f"{original}"
+        "===NEW===\n"
+        f"{original}# اضافه{ZWNJ}شده\n"
+        "===END PATCH===\n"
+        "===SUMMARY===\n"
+        "appended line\n"
+        "===END SUMMARY===\n"
+    )
+    monkeypatch.setattr(d, "call_gemini", _fake_caller([response]))
+
+    out = d.worker_delegate(
+        "append line", "test-zwnj-gemini",
+        files_arg="fa_ok.py", allow_write_arg="*.py",
+        verify_cmd="true", retries=0, project_root=tmp_path,
+    )
+    assert "ZWNJ WARNING" not in out
+    assert "ZWNJ REGRESSION" not in out
+
+
+def test_builtin_zwnj_guard_noop_for_non_persian_file(tmp_path, monkeypatch):
+    """Non-Persian files (0 ZWNJ before and after) must produce no warning."""
+    _setup_worker_env(tmp_path, monkeypatch)
+    target = tmp_path / "en_only.py"
+    target.write_text("x = 1\n")
+
+    response = (
+        "===FILE: en_only.py===\n"
+        "x = 2\n"
+        "===END FILE===\n"
+        "===SUMMARY===\n"
+        "bumped x\n"
+        "===END SUMMARY===\n"
+    )
+    monkeypatch.setattr(d, "call_gemini", _fake_caller([response]))
+
+    out = d.worker_delegate(
+        "bump x", "test-zwnj-gemini",
+        files_arg="en_only.py", allow_write_arg="*.py",
+        verify_cmd="true", retries=0, project_root=tmp_path,
+    )
+    assert "ZWNJ" not in out
+
+
+def test_format_summary_deduplicates_wo_guard_step_5_finding():
+    """When wo_guard.sh step 5 already failed on ZWNJ, report as one unified finding."""
+    wo_guard_fail = (
+        "===ZWNJ-GUARD-RECEIPT===\n"
+        "regressions=1\n"
+        "===END-ZWNJ-GUARD-RECEIPT===\n"
+        "❌ WO-GUARD FAILED: ZWNJ half-spaces were lost by this delegation\n"
+    )
+    out = d._format_worker_summary(
+        [("fa.py", 100)], [], "scripts/wo_guard.sh ...", "FAIL", 1, 1, 0.2,
+        "edited", 1, 0.0, "gemini-test", wo_guard_fail, [],
+        zwnj_regressions=[("fa.py", 3, 1)],
+    )
+    assert "ZWNJ WARNING" not in out
+    assert "ZWNJ REGRESSION" in out
+    assert "fa.py (3 -> 1, -2)" in out
+    assert "same finding as wo_guard.sh step 5" in out

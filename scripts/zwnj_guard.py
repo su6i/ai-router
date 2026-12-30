@@ -48,26 +48,33 @@ def _changed_files(repo: str, base: str) -> list[str]:
     return [f for f in r.stdout.splitlines() if f.strip()]
 
 
-def check(repo: str, base: str) -> tuple[int, list[tuple[str, int, int]], list[tuple[str, int, int]]]:
-    """Returns (exit_code, full_receipt, regressions). Pure — no printing."""
-    files = _changed_files(repo, base)
+def check_texts(
+    entries: list[tuple[str, str | None, str | None]],
+) -> tuple[int, list[tuple[str, int, int]], list[tuple[str, int, int]]]:
+    """Compare (path, before_text, after_text) pairs for ZWNJ (U+200C) loss.
+
+    Returns (exit_code, full_receipt, regressions). Pure — no printing.
+    """
     receipt: list[tuple[str, int, int]] = []
     regressions: list[tuple[str, int, int]] = []
-    for f in files:
-        before_text = _git_show(repo, base, f)
-        if before_text is None:
-            continue  # file did not exist at BASE — nothing to regress against
-        after_text = _git_show(repo, "HEAD", f)
-        if after_text is None:
-            continue  # file was removed in HEAD — not a ZWNJ-loss case
+    for path, before_text, after_text in entries:
+        if before_text is None or after_text is None:
+            continue  # missing before (new file) or after (removed file)
         before = before_text.count(ZWNJ)
         after = after_text.count(ZWNJ)
         if before == 0 and after == 0:
             continue
-        receipt.append((f, before, after))
+        receipt.append((path, before, after))
         if after < before:
-            regressions.append((f, before, after))
+            regressions.append((path, before, after))
     return (1 if regressions else 0), receipt, regressions
+
+
+def check(repo: str, base: str) -> tuple[int, list[tuple[str, int, int]], list[tuple[str, int, int]]]:
+    """Returns (exit_code, full_receipt, regressions). Pure — no printing."""
+    files = _changed_files(repo, base)
+    entries = [(f, _git_show(repo, base, f), _git_show(repo, "HEAD", f)) for f in files]
+    return check_texts(entries)
 
 
 def main() -> int:

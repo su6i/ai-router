@@ -208,6 +208,23 @@ also dropped 900s → 600s, re-measured against the ledger's own latency distrib
 `--scorecard` surfaces a `%unverified` column per model so an unverified run stays
 visible in the comparison D-233 exists to produce.
 
+**T-1003: ZWNJ (U+200C) regression detection is built into `delegate_worker`.**
+`scripts/zwnj_guard.py` (git `base..HEAD`) previously ran only when a caller
+wired `scripts/wo_guard.sh` step 5 into `--verify`, leaving runs without
+`wo_guard.sh` silently unprotected against worker models stripping Persian
+half-spaces (proven by `tests/test_zwnj_preservation.py` to originate in model
+generation, not the router write path). `_worker_delegate_inner()` now snapshots
+every written/patched file before the run's first write (and on retries) and
+reuses `zwnj_guard.check_texts()` unconditionally at the end of every
+`delegate_worker` call — independent of `--verify`. Any drop in U+200C count
+surfaces an explicit `⚠️  ZWNJ WARNING` line naming the file(s) and
+before/after counts in the returned summary (superseding manual "keep agy away
+from Persian files" workarounds). When `--verify` also routes through
+`wo_guard.sh` step 5 and fails on ZWNJ, the summary consolidates the signal as
+a single finding (`same finding as wo_guard.sh step 5 in verify output below`).
+`wo_guard.sh` step 5 remains intact as a secondary, layer-2-wired defense for
+git commits.
+
 Escalation ladder for a coding task:
 `agy (default) → deepseek-flash → deepseek-pro → sonnet-5 → opus-4.8 (me) → fable-5`.
 Each step only if the previous output fails review.

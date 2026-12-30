@@ -39,6 +39,7 @@ import datetime as dt
 from datetime import datetime, timezone
 import fnmatch
 import hashlib
+import importlib.util
 import json
 import logging
 import os
@@ -2313,10 +2314,63 @@ def _compute_cache_hit_rate(cache: int, pin: int, provider: str) -> tuple[str, s
     return f"{rate:.1f}%", None
 
 
+def _load_zwnj_guard():
+    """Load scripts/zwnj_guard.py once as a single source of truth for U+200C counting."""
+    script_path = Path(__file__).resolve().parent.parent / "scripts" / "zwnj_guard.py"
+    spec = importlib.util.spec_from_file_location("zwnj_guard", script_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load zwnj_guard from {script_path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _snapshot_zwnj_before(before_map: dict[str, str | None], paths, project_root: Path) -> None:
+    """Record pre-run file contents for any path not yet snapshotted."""
+    for rel in paths:
+        if rel in before_map:
+            continue
+        p = project_root / rel
+        if p.exists() and p.is_file():
+            try:
+                before_map[rel] = p.read_text(errors="replace")
+            except OSError:
+                before_map[rel] = None
+        else:
+            before_map[rel] = None
+
+
+def _check_zwnj_regressions(
+    before_map: dict[str, str | None],
+    written: list,
+    patched: list,
+    project_root: Path,
+) -> list[tuple[str, int, int]]:
+    """Run scripts/zwnj_guard.check_texts() on every file written or patched this run."""
+    touched = list(dict.fromkeys([p for p, _ in written] + [p for p, _, _ in patched]))
+    if not touched:
+        return []
+    entries: list[tuple[str, str | None, str | None]] = []
+    for rel in touched:
+        p = project_root / rel
+        if p.exists() and p.is_file():
+            try:
+                after_text = p.read_text(errors="replace")
+            except OSError:
+                after_text = None
+        else:
+            after_text = None
+        entries.append((rel, before_map.get(rel), after_text))
+    zwnj_guard = _load_zwnj_guard()
+    _rc, _receipt, regressions = zwnj_guard.check_texts(entries)
+    return regressions
+
+
 def _format_worker_summary(written, rejected, verify_cmd, verify_status, attempt,
                             max_attempts, elapsed, summary, total_files, cost,
                             echoed_model, fail_tail, hit_rates, patched=(),
-                            token_alarm: str | None = None):
+                            token_alarm: str | None = None,
+                            zwnj_regressions: list[tuple[str, int, int]] | None = None):
     def fmt_written(items):
         return ", ".join(f"{p} ({_human_size(sz)})" for p, sz in items) if items else "(none)"
 
@@ -2331,6 +2385,20 @@ def _format_worker_summary(written, rejected, verify_cmd, verify_status, attempt
     lines = []
     if token_alarm:
         lines.append(token_alarm)
+    if zwnj_regressions:
+        details = ", ".join(f"{p} ({b} -> {a}, -{b - a})" for p, b, a in zwnj_regressions)
+        if verify_status == "FAIL" and fail_tail and (
+            "ZWNJ-GUARD" in fail_tail or "ZWNJ half-spaces were lost" in fail_tail
+        ):
+            lines.append(
+                f"⚠️  ZWNJ REGRESSION: half-spaces (U+200C) dropped in: {details} "
+                "(same finding as wo_guard.sh step 5 in verify output below)"
+            )
+        else:
+            lines.append(
+                f"⚠️  ZWNJ WARNING: half-spaces (U+200C) dropped in: {details} "
+                "(worker-model generation loss — verify/restore before committing)"
+            )
     if not written and not patched and total_files > 0:
         # Owner decree 2026-07-27: a run where every block was rejected
         # (e.g. every FILE was a forbidden large-file rewrite) must NOT read
@@ -2525,6 +2593,12 @@ def _worker_delegate_inner(task: str, model: str, files_arg: str, allow_write_ar
                      "one re-prompt — protocol failure")
     history.append({"role": "assistant", "content": answer})
 
+    zwnj_before: dict[str, str | None] = {}
+    _snapshot_zwnj_before(
+        zwnj_before,
+        [p for p, _ in files] + [p for p, _, _ in patches],
+        project_root,
+    )
     written, rejected = _write_files(files, project_root, allow_patterns, allow_full_rewrite)
     patched, patch_rejected = _apply_patches(patches, project_root, allow_patterns)
     rejected.extend(patch_rejected)
@@ -2569,6 +2643,11 @@ def _worker_delegate_inner(task: str, model: str, files_arg: str, allow_write_ar
             if retry_summary:
                 summary = retry_summary
             if retry_files or retry_patches:
+                _snapshot_zwnj_before(
+                    zwnj_before,
+                    [p for p, _ in retry_files] + [p for p, _, _ in retry_patches],
+                    project_root,
+                )
                 more_written, more_rejected = _write_files(retry_files, project_root, allow_patterns, allow_full_rewrite)
                 more_patched, more_patch_rejected = _apply_patches(retry_patches, project_root, allow_patterns)
                 more_rejected.extend(more_patch_rejected)
@@ -2616,11 +2695,14 @@ def _worker_delegate_inner(task: str, model: str, files_arg: str, allow_write_ar
                         f"(AI_ROUTER_MAX_TOKENS_PER_RUN). This is NOT a normal small run — "
                         f"treat the result with the same suspicion as a runaway.")
 
+    zwnj_regressions = _check_zwnj_regressions(zwnj_before, written, patched, project_root)
+
     return _format_worker_summary(written, rejected, verify_cmd, verify_status, attempt,
                                   verify_max_attempts if verify_cmd else max_attempts,
                                   elapsed, summary, total_files, total_cost,
                                   echoed_model, fail_output, hit_rates, patched=patched,
-                                  token_alarm=_token_alarm)
+                                  token_alarm=_token_alarm,
+                                  zwnj_regressions=zwnj_regressions)
 
 
 def _write_worker_audit(model, echoed, project, commit, written, rejected,
