@@ -26,7 +26,6 @@ Contract (Antigravity Stop):
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import re
 import shutil
@@ -300,7 +299,6 @@ def check_heavy_session_gate(payload: dict[str, Any]) -> str | None:
     smt = sess.stat().st_mtime if sess.is_file() else 0
     amt = amem.stat().st_mtime if amem.is_file() else 0
 
-    cid = common.get_conversation_id(payload) or "nosession"
     mark_dir = Path(tempfile.gettempdir()) / "agy-session-save-gate"
     mark_dir.mkdir(parents=True, exist_ok=True)
     key = hashlib.sha1(tp.encode()).hexdigest()[:16]
