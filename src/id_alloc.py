@@ -65,7 +65,14 @@ def get_base_dir():
     return os.environ.get("AGENT_MEMORY_DIR", os.path.expanduser("~/.local/share/agent-projects/_memory"))
 
 def get_projects_root():
-    return os.environ.get("AGENT_PROJECTS_ROOT", os.path.expanduser("~/.local/share/agent-projects"))
+    if "AGENT_PROJECTS_ROOT" in os.environ:
+        return os.environ["AGENT_PROJECTS_ROOT"]
+    if "AGENT_MEMORY_DIR" in os.environ:
+        mem_dir = os.path.normpath(os.environ["AGENT_MEMORY_DIR"])
+        if os.path.basename(mem_dir) == "_memory":
+            return os.path.dirname(mem_dir)
+        return mem_dir
+    return os.path.expanduser("~/.local/share/agent-projects")
 
 _SKIP_WORKSPACE_DIRS = {".git", ".venv", "__pycache__", "node_modules"}
 _SKIP_BINARY_EXTS = {

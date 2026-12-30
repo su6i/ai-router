@@ -479,3 +479,19 @@ def test_check_surfaces_workspace_only_ids(isolated_paths, capsys):
     assert "manually assigned: T-003" not in out
     assert "gap in sequence: T-002" not in out
 
+
+def test_get_projects_root_derives_from_agent_memory_dir(tmp_path, monkeypatch):
+    monkeypatch.delenv("AGENT_PROJECTS_ROOT", raising=False)
+
+    vault_mem = tmp_path / "vault" / "_memory"
+    monkeypatch.setenv("AGENT_MEMORY_DIR", str(vault_mem))
+    assert id_alloc.get_projects_root() == str(tmp_path / "vault")
+
+    bare_mem = tmp_path / "isolated_only"
+    monkeypatch.setenv("AGENT_MEMORY_DIR", str(bare_mem))
+    assert id_alloc.get_projects_root() == str(bare_mem)
+
+    explicit = tmp_path / "explicit_projects"
+    monkeypatch.setenv("AGENT_PROJECTS_ROOT", str(explicit))
+    assert id_alloc.get_projects_root() == str(explicit)
+

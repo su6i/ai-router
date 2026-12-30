@@ -23,6 +23,7 @@ import id_alloc  # noqa: E402  (sys.path is set above so the src module resolves
 @pytest.fixture(autouse=True)
 def isolated_paths(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENT_MEMORY_DIR", str(tmp_path))
+    monkeypatch.delenv("AGENT_PROJECTS_ROOT", raising=False)
     yield tmp_path
 
 def _registry_max(prefix):
