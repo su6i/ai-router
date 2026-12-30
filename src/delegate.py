@@ -4601,7 +4601,27 @@ def send_to_owner(files: list[str], title: str, bot: str = "ai-router") -> str:
     return "message_id=" + ",".join(str(m) for m in msg_ids)
 
 
-def send_note(to_project: str, message: str, priority: str = "normal", subject: str = "", notify: bool | None = None) -> str:
+def _normalize_answers(answers: str | list[str] | tuple[str, ...] | None) -> str:
+    """Normalize optional request id(s) into a comma-joined frontmatter string."""
+    if not answers:
+        return ""
+    if isinstance(answers, str):
+        parts = [part.strip() for part in answers.split(",")]
+    elif isinstance(answers, (list, tuple)):
+        parts = [str(item).strip() for item in answers]
+    else:
+        raise ValueError("'answers' must be a string, list of strings, or None")
+    return ", ".join(part for part in parts if part)
+
+
+def send_note(
+    to_project: str,
+    message: str,
+    priority: str = "normal",
+    subject: str = "",
+    notify: bool | None = None,
+    answers: str | list[str] | None = None,
+) -> str:
     """Send a note to another project's inbox."""
     if priority not in ("low", "normal", "high"):
         priority = "normal"
@@ -4640,6 +4660,9 @@ priority: {priority}
 read: false"""
     if subject:
         content_note += f"\nsubject: {subject}"
+    normalized_answers = _normalize_answers(answers)
+    if normalized_answers:
+        content_note += f"\nanswers: {normalized_answers}"
     content_note += f"""
 ---
 
@@ -4959,6 +4982,7 @@ def main():
     ap.add_argument("--inbox", action="store_true", help="list unread notes in the current project inbox")
     ap.add_argument("--peek", action="store_true", help="peek at the inbox (show count/subjects, don't mark read)")
     ap.add_argument("--subject", default="", help="subject for the note")
+    ap.add_argument("--answers", default="", help="optional request id(s) this note answers (comma-separated)")
     ap.add_argument("--priority", default="normal", help="priority for the note (low|normal|high)")
     ap.add_argument("--agent", action="store_true", help="agent mode: use agy or codewhale exec for multi-step exploration")
     ap.add_argument("--runner", default="agy", help="agent mode runner: agy (default) or codewhale")
@@ -5160,7 +5184,7 @@ def main():
         if not a.prompt:
             sys.exit("❌ need -p PROMPT or message string for the note body")
         try:
-            print(send_note(a.note, a.prompt, priority=a.priority, subject=a.subject))
+            print(send_note(a.note, a.prompt, priority=a.priority, subject=a.subject, answers=a.answers))
         except Exception as e:  # noqa: BLE001
             sys.exit(f"❌ {e}")
         return

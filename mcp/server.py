@@ -297,7 +297,14 @@ TOOLS = [
                 "to_project": {"type": "string", "description": "The target project to send the note to."},
                 "message": {"type": "string", "description": "The content of the note."},
                 "priority": {"type": "string", "enum": ["low", "normal", "high"], "default": "normal"},
-                "subject": {"type": "string"}
+                "subject": {"type": "string"},
+                "answers": {
+                    "oneOf": [
+                        {"type": "string"},
+                        {"type": "array", "items": {"type": "string"}}
+                    ],
+                    "description": "Optional request ID(s) this note answers (e.g. 'ARX-REQ-009' or ['ARX-REQ-009', 'ARX-REQ-010'])."
+                }
             },
             "required": ["to_project", "message"]
         }
@@ -621,8 +628,9 @@ def handle_send_note(args: dict) -> dict:
         raise ValueError("'message' is required and must be a non-empty string")
     priority = args.get("priority", "normal")
     subject = args.get("subject", "")
+    answers = args.get("answers")
     
-    res = d.send_note(to_project, message, priority=priority, subject=subject)
+    res = d.send_note(to_project, message, priority=priority, subject=subject, answers=answers)
     return _text_result(res)
 
 def handle_list_notes(args: dict) -> dict:

@@ -142,8 +142,8 @@ Agents can send notes to other projects using `r note` or the `send_note` MCP to
 ```bash
 # Send a note to the 'arix' project
 r note arix "Please review my latest PR."
-# Or via CLI
-python3 src/delegate.py --note arix -p "Please review my latest PR."
+# Or via CLI (optionally declaring which request ID(s) the note answers)
+python3 src/delegate.py --note arix -p "Please review my latest PR." --answers "ARX-REQ-009, ARX-REQ-010"
 
 # Read notes for the current project (marks as read)
 r inbox
