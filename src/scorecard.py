@@ -75,6 +75,7 @@ def show_scorecard(audit_path, since: str | None = None) -> str:
     total_timeouts = 0
     total_timeout_quota = 0
     total_rejected = 0
+    unlimited_tokens_runs = 0
 
     with path.open("r", encoding="utf-8") as f:
         for line in f:
@@ -137,8 +138,17 @@ def show_scorecard(audit_path, since: str | None = None) -> str:
                 "cost_usd_sum": 0.0,
                 "has_cost_usd_equiv": False,
                 "cost_usd_equiv_sum": 0.0,
+                "unlimited_tokens_count": 0,
             })
             stats["runs"] += 1
+
+            max_tok = rec.get("max_tokens_per_run")
+            unl_reason = rec.get("unlimited_tokens_reason")
+            if (isinstance(max_tok, int) and not isinstance(max_tok, bool) and max_tok == 0) or (
+                isinstance(unl_reason, str) and unl_reason.strip()
+            ):
+                stats["unlimited_tokens_count"] += 1
+                unlimited_tokens_runs += 1
 
             rung = rec.get("ladder_rung")
             fb_reason = rec.get("fallback_reason")
@@ -321,6 +331,15 @@ def show_scorecard(audit_path, since: str | None = None) -> str:
     if total_rejected > 0:
         table_lines.append(
             f"Rejected pre-dispatch (excluded from verify_pass): {total_rejected}"
+        )
+    if unlimited_tokens_runs > 0:
+        by_model = ", ".join(
+            f"{m}={model_stats[m]['unlimited_tokens_count']}"
+            for m in sorted(all_models)
+            if model_stats.get(m, {}).get("unlimited_tokens_count", 0) > 0
+        )
+        table_lines.append(
+            f"Unlimited token breaker (max_tokens_per_run=0): {unlimited_tokens_runs} run(s) ({by_model})"
         )
 
     return "\n".join(table_lines)

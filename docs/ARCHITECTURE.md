@@ -187,7 +187,24 @@ cap (default 8, `AI_ROUTER_MAX_FILES_PER_RUN` / `--max-files`) aborts the same w
 before the call — a flash-class model loses the thread across large fan-outs (rule
 070 evidence: Arix Sense 0005, 13 blocking defects). A second cap bounds the
 *bytes* those files carry (default 400 KB, `AI_ROUTER_MAX_INPUT_BYTES_PER_RUN` /
-`--max-input-bytes`), because a file count is not a size — T-959. What that cap
+`--max-input-bytes`), because a file count is not a size — T-959.
+**Override capacity guard & CLI stdin verification (T-1004 / WO-0076):**
+When `max_input_bytes` is overridden above the 400 KB default (or set to `0`),
+`_enforce_verify_and_cap()` validates the estimated total prompt size (declared
+files + task text + system prompt overhead) against the OS argv limit
+(`os.sysconf("SC_ARG_MAX")`, falling back to `DEFAULT_ARGV_CAPACITY_BYTES = 262_144`
+when unavailable, minus env bytes and `ARGV_SAFETY_HEADROOM_BYTES = 32_768`).
+If exceeded, it refuses with an actionable `ValueError` naming total bytes,
+capacity, and the three largest files — preventing raw `OSError: Argument list too long`
+in `subprocess.Popen`. Verified directly against `agy --help`: plain `agy -p`
+(`--input-format text`) has no `--prompt-file` flag and does not read a plain-text
+prompt from stdin (only `--input-format stream-json` reads NDJSON from stdin, which
+also requires `--output-format stream-json`). Because worker/plan mode intentionally
+omits `--add-dir` so the router stays the sole trusted writer, the `SC_ARG_MAX`
+guard is the durable fix. **Dispatch guidance:** exclude large lockfiles (e.g.
+`uv.lock`) and `CHANGELOG.md` from `--files` / `--allow-write` and hand-edit them in
+layer 2 instead; size file lists up front against the 400 KB default cap.
+What the byte cap
 does NOT bound, stated plainly: ledger analysis of the 2026-09-06 agy quota burn
 found each dispatch on its own `conversation_id`, so the multi-million-token runs
 grew inside a single conversation from agy's own agentic file exploration, not
@@ -223,6 +240,23 @@ also dropped 900s → 600s, re-measured against the ledger's own latency distrib
 `verify_present`, `no_verify_reason`, and `files_written_count` per run, and
 `--scorecard` surfaces a `%unverified` column per model so an unverified run stays
 visible in the comparison D-233 exists to produce.
+
+**T-1005 (WO-0077): `max_tokens_per_run=0` requires an explicit reason.**
+Disabling the per-run token circuit breaker (`--max-tokens-per-run 0` or MCP
+`delegate_worker(max_tokens_per_run=0)`) is no longer a bare override: callers
+must also supply a non-empty written `--unlimited-tokens-reason` /
+`unlimited_tokens_reason` (empty/whitespace rejected, mirroring `no_verify_reason`),
+or the call is refused with a `ValueError` quoting *"silent overspend is forbidden
+even by omission"*. Positive budgets (including the 8M default) are unaffected.
+`_write_worker_audit()` records both `max_tokens_per_run` and
+`unlimited_tokens_reason`, and `--scorecard` prints an
+`Unlimited token breaker (max_tokens_per_run=0)` footer with per-model counts.
+*Recorded thrash-loop data point (out of scope for a code fix here):* a single
+`gemini-3.8-flash-high` delegation burned 9.5M tokens on a 4-file change that
+ended up as 46 insertions / 8 deletions (hitting the 8M breaker) after rewriting
+the top of `sense/README.md` wholesale and inventing a fake `docs/en/` tree with
+dead links in place of real ones — the breaker worked correctly; the follow-up
+belongs on the worker's retry/self-fix loop itself.
 
 **T-1003: ZWNJ (U+200C) regression detection is built into `delegate_worker`.**
 `scripts/zwnj_guard.py` (git `base..HEAD`) previously ran only when a caller

@@ -211,7 +211,9 @@ TOOLS = [
                 "max_files": {"type": "integer",
                               "description": "override the default 8-file-per-run cap for this call"},
                 "max_tokens_per_run": {"type": "integer",
-                                       "description": "override the default 8,000,000-token-per-run circuit breaker for this call; 0 disables it (agy channel only)"},
+                                       "description": "override the default 8,000,000-token-per-run circuit breaker for this call; 0 disables it (agy channel only) and requires a non-empty unlimited_tokens_reason"},
+                "unlimited_tokens_reason": {"type": "string",
+                                            "description": "required when max_tokens_per_run=0: explicit, logged reason for disabling the per-run token circuit breaker; empty/whitespace is rejected"},
             },
             "required": ["prompt", "workdir"],
         },
@@ -500,7 +502,8 @@ def handle_delegate_worker(args: dict) -> dict:
             prompt, model, args.get("files", ""), args.get("allow_write", ""),
             args.get("verify", ""), retries, project_root=Path(workdir), via="mcp",
             no_verify_reason=args.get("no_verify_reason"), max_files=args.get("max_files"),
-            max_tokens_per_run=args.get("max_tokens_per_run"))
+            max_tokens_per_run=args.get("max_tokens_per_run"),
+            unlimited_tokens_reason=args.get("unlimited_tokens_reason"))
     return _text_result(summary)
 
 

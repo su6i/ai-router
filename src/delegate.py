@@ -2789,6 +2789,39 @@ DEFAULT_MAX_TOKENS_PER_RUN = 8_000_000
 # overspend is forbidden even by omission.
 DEFAULT_DAILY_TOKEN_BUDGET = 20_000_000
 
+# Conservative fallback when os.sysconf("SC_ARG_MAX") is unavailable (e.g.
+# platforms without POSIX SC_ARG_MAX). 262,144 bytes (256 KiB).
+DEFAULT_ARGV_CAPACITY_BYTES = 262_144
+# Safety headroom reserved for environment variables, CLI flags, and wrapper
+# framing when validating an overridden max_input_bytes against OS argv capacity.
+ARGV_SAFETY_HEADROOM_BYTES = 32_768
+
+
+def _get_argv_capacity_bytes() -> int:
+    try:
+        return int(os.sysconf("SC_ARG_MAX"))
+    except (AttributeError, ValueError, OSError):
+        return DEFAULT_ARGV_CAPACITY_BYTES
+
+
+def _env_bytes() -> int:
+    return sum(
+        len(k.encode("utf-8", errors="replace")) + len(v.encode("utf-8", errors="replace")) + 2
+        for k, v in os.environ.items()
+    )
+
+
+def _estimate_system_prompt_overhead_bytes() -> int:
+    try:
+        return (
+            len(WORKER_PROTOCOL_SYSTEM.encode("utf-8", errors="replace"))
+            + len(AGY_NO_TOOLS_ADDENDUM.encode("utf-8", errors="replace"))
+            + 1_024
+        )
+    except Exception:
+        return 16_384
+
+
 def _resolve_max_tokens_per_run(max_tokens_per_run: int | None) -> int:
     if max_tokens_per_run is not None:
         return max_tokens_per_run
@@ -2804,7 +2837,10 @@ def _enforce_verify_and_cap(files_arg: str, allow_write_arg: str, verify_cmd: st
                              max_input_bytes: int | None = None,
                              is_research: bool = False,
                              model: str | None = None,
-                             via: str | None = None) -> None:
+                             via: str | None = None,
+                             task_text: str = "",
+                             max_tokens_per_run: int | None = None,
+                             unlimited_tokens_reason: str | None = None) -> None:
     """T-954 mechanical pre-call gate. MUST be the first thing a delegation
     entry point does — before check_budget, before resolve_model, before any
     provider call. Raises ValueError (never sys.exit — callers already catch
@@ -2840,6 +2876,22 @@ def _enforce_verify_and_cap(files_arg: str, allow_write_arg: str, verify_cmd: st
             "real reason or drop the flag entirely."
         )
 
+    if unlimited_tokens_reason is not None and not unlimited_tokens_reason.strip():
+        raise ValueError(
+            "--unlimited-tokens-reason was given but is empty/whitespace — give a "
+            "real reason or drop the flag entirely."
+        )
+
+    effective_token_budget = _resolve_max_tokens_per_run(max_tokens_per_run)
+    if effective_token_budget <= 0 and (
+        unlimited_tokens_reason is None or not unlimited_tokens_reason.strip()
+    ):
+        raise ValueError(
+            "max_tokens_per_run=0 disables the per-run token circuit breaker and "
+            "requires a non-empty written reason via --unlimited-tokens-reason / "
+            "unlimited_tokens_reason (T-1005: silent overspend is forbidden even by omission)."
+        )
+
     if not verify_cmd and (no_verify_reason is None or not no_verify_reason.strip()):
         if _targets_look_like_code(files_arg, allow_write_arg, is_research=is_research):
             raise ValueError(
@@ -2864,11 +2916,13 @@ def _enforce_verify_and_cap(files_arg: str, allow_write_arg: str, verify_cmd: st
         _log_rejected(msg)
         raise ValueError(msg)
 
-    # Input-size cap (T-959). Files are read from disk by the worker, so their
-    # on-disk size is what actually reaches the provider. stat() only — never
-    # read the files here, or the gate costs what it is trying to save.
+    # Input-size cap (T-959) + OS argv capacity guard on override (T-1004).
+    # Files are read from disk by the worker, so their on-disk size is what
+    # actually reaches the provider. stat() only — never read the files here,
+    # or the gate costs what it is trying to save.
     byte_cap = _resolve_max_input_bytes_per_run(max_input_bytes)
-    if byte_cap > 0 and rel_files:
+    is_override_above_default = (byte_cap == 0) or (byte_cap > DEFAULT_MAX_INPUT_BYTES_PER_RUN)
+    if rel_files and (byte_cap > 0 or is_override_above_default):
         root = Path(project_root) if project_root else Path.cwd()
         sized = []
         for rel in rel_files:
@@ -2882,7 +2936,7 @@ def _enforce_verify_and_cap(files_arg: str, allow_write_arg: str, verify_cmd: st
                 # create. It contributes nothing to the input.
                 continue
         total = sum(n for _, n in sized)
-        if total > byte_cap:
+        if byte_cap > 0 and total > byte_cap:
             worst = ", ".join(f"{r} ({n // 1024} KB)"
                               for r, n in sorted(sized, key=lambda x: -x[1])[:3])
             msg = (
@@ -2896,6 +2950,28 @@ def _enforce_verify_and_cap(files_arg: str, allow_write_arg: str, verify_cmd: st
             )
             _log_rejected(msg)
             raise ValueError(msg)
+        if is_override_above_default:
+            task_bytes = len((task_text or "").encode("utf-8", errors="replace"))
+            overhead_bytes = _estimate_system_prompt_overhead_bytes()
+            env_bytes = _env_bytes()
+            arg_max = _get_argv_capacity_bytes()
+            usable_cap = max(0, arg_max - env_bytes - ARGV_SAFETY_HEADROOM_BYTES)
+            estimated_total = total + task_bytes + overhead_bytes
+            if estimated_total > usable_cap:
+                worst = ", ".join(f"{r} ({n // 1024} KB)"
+                                  for r, n in sorted(sized, key=lambda x: -x[1])[:3])
+                msg = (
+                    f"this delegation's overridden --max-input-bytes would send an "
+                    f"estimated {estimated_total // 1024} KB ({estimated_total:,} bytes) "
+                    f"to the worker argv (files: {total // 1024} KB, task+system overhead: "
+                    f"{(task_bytes + overhead_bytes) // 1024} KB), exceeding the OS argv "
+                    f"capacity of {usable_cap // 1024} KB ({usable_cap:,} bytes usable of "
+                    f"{arg_max:,} SC_ARG_MAX after env/headroom). Largest: {worst}. "
+                    f"Split the work or exclude large files (e.g. lockfiles, CHANGELOG.md) "
+                    f"instead of overriding past OS argv limits (T-1004)."
+                )
+                _log_rejected(msg)
+                raise ValueError(msg)
 
 
 def _get_channel_system_prompt(model: str) -> str:
@@ -3123,6 +3199,7 @@ def _worker_delegate_inner(task: str, model: str, files_arg: str, allow_write_ar
                      resume: bool = True, self_fix: bool = True,
                      no_verify_reason: str | None = None,
                      max_tokens_per_run: int | None = None,
+                     unlimited_tokens_reason: str | None = None,
                      channel: str | None = None, ladder_rung: int | None = None,
                      fallback_reason: str | None = None) -> str:
     """Worker mode per DELEGATE-TOOL-DESIGN.md SPEC v1. Only the returned summary
@@ -3434,7 +3511,9 @@ def _worker_delegate_inner(task: str, model: str, files_arg: str, allow_write_ar
                         latency_s=_worker_latency_s, cost_usd_equiv=_worker_eq_cost,
                         cost_equiv_basis=_worker_eq_basis, no_verify_reason=no_verify_reason,
                         workdir=str(project_root.resolve()),
-                        channel=cur_channel, ladder_rung=ladder_rung, fallback_reason=fallback_reason)
+                        channel=cur_channel, ladder_rung=ladder_rung, fallback_reason=fallback_reason,
+                        max_tokens_per_run=_effective_token_budget,
+                        unlimited_tokens_reason=unlimited_tokens_reason)
 
     _run_total_tokens = total_pin + total_pout + total_cache
     _token_alarm = None
@@ -3461,7 +3540,8 @@ def _write_worker_audit(model, echoed, project, commit, written, rejected,
                         pin=0, pout=0, cache=0, latency_s=None, cost_usd_equiv=None,
                         cost_equiv_basis=None, no_verify_reason=None, workdir=None,
                         channel=None, ladder_rung=None, fallback_reason=None,
-                        error_reason=None):
+                        error_reason=None, max_tokens_per_run=None,
+                        unlimited_tokens_reason=None):
     audit_file = AUDIT
     audit_file.parent.mkdir(parents=True, exist_ok=True)
     rec = {
@@ -3485,6 +3565,8 @@ def _write_worker_audit(model, echoed, project, commit, written, rejected,
         "verify_cmd": verify_cmd, "verify_status": verify_status,
         "verify_present": verify_status not in ("SKIPPED", "TIMEOUT", "TIMEOUT_QUOTA", "REJECTED"),
         "no_verify_reason": no_verify_reason,
+        "max_tokens_per_run": max_tokens_per_run,
+        "unlimited_tokens_reason": unlimited_tokens_reason,
         "files_written_count": len(written),
         "attempts": attempts,
         "self_fix_rounds": self_fix_rounds,
@@ -3563,10 +3645,14 @@ def worker_delegate(task: str, model: str, files_arg: str, allow_write_arg: str,
                      resume: bool = True, self_fix: bool = True,
                      no_verify_reason: str | None = None, max_files: int | None = None,
                      max_input_bytes: int | None = None,
-                     max_tokens_per_run: int | None = None) -> str:
+                     max_tokens_per_run: int | None = None,
+                     unlimited_tokens_reason: str | None = None) -> str:
     _enforce_verify_and_cap(files_arg, allow_write_arg, verify_cmd, no_verify_reason,
                             max_files, project_root, max_input_bytes,
-                            model=model, via=via)
+                            model=model, via=via,
+                            task_text=task,
+                            max_tokens_per_run=max_tokens_per_run,
+                            unlimited_tokens_reason=unlimited_tokens_reason)
     # Resolve here, not only in the CLI: `agy` stopped being a MODELS key when
     # the catalog was opened (it is now an ALIAS for gemini-3.1-pro-high), and
     # callers that bypass the CLI — the MCP server above all — hand us the raw
@@ -3627,6 +3713,7 @@ def worker_delegate(task: str, model: str, files_arg: str, allow_write_arg: str,
                 task, cur_model, files_arg, allow_write_arg, verify_cmd, retries,
                 project_root, via, estimate, allow_full_rewrite, session_key, resume, self_fix,
                 no_verify_reason=no_verify_reason, max_tokens_per_run=max_tokens_per_run,
+                unlimited_tokens_reason=unlimited_tokens_reason,
                 channel=cur_channel, ladder_rung=rung_idx, fallback_reason=fallback_reason
             )
         except QuotaExhaustedError as e:
@@ -4564,7 +4651,11 @@ def main():
                           "for this one call; 0 disables the input-size cap")
     ap.add_argument("--max-tokens-per-run", type=int, default=None,
                      help="override AI_ROUTER_MAX_TOKENS_PER_RUN (default 8000000) "
-                          "for this one call; 0 disables the per-run token circuit breaker (agy channel only)")
+                          "for this one call; 0 disables the per-run token circuit breaker (agy channel only) "
+                          "and requires --unlimited-tokens-reason")
+    ap.add_argument("--unlimited-tokens-reason", default=None,
+                     help="required when --max-tokens-per-run 0: explicit, logged reason "
+                          "for disabling the per-run token circuit breaker (empty/whitespace is rejected)")
     ap.add_argument("--retries", type=int, default=1,
                     help="worker mode: verify-failure retries (default 1, max 2)")
     ap.add_argument("--no-self-fix", action="store_true",
@@ -4850,7 +4941,8 @@ def main():
                               session_key=a.session_key or None, self_fix=not a.no_self_fix,
                               no_verify_reason=a.no_verify_reason, max_files=a.max_files,
                               max_input_bytes=a.max_input_bytes,
-                              max_tokens_per_run=a.max_tokens_per_run))
+                              max_tokens_per_run=a.max_tokens_per_run,
+                              unlimited_tokens_reason=a.unlimited_tokens_reason))
         return
 
     try:

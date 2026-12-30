@@ -577,15 +577,23 @@ python3 src/delegate.py --model flash \
   flag). Over the cap the run aborts before the model call — split the work
   into smaller dispatches instead.
 - `--max-input-bytes <n>` — T-959: per-delegation cap on the total on-disk
-  size of the declared files, default 400000
+  size of the declared files, default 400000 (~400 KB)
   (`AI_ROUTER_MAX_INPUT_BYTES_PER_RUN` env var; `0` disables). The file-count
   cap does not bound a run — two files reach megabytes when one is a 157 KB
   module. Files are `stat()`ed, never read; a declared path that does not
   exist yet is one the worker will create and counts as nothing. The error
-  names the three largest files so "split the work" is actionable.
+  names the three largest files so "split the work" is actionable. Exclude
+  large lockfiles (e.g. `uv.lock`) and `CHANGELOG.md` from `--files` /
+  `--allow-write` and hand-edit them in layer 2 instead. Overrides above the
+  400 KB default (or `0`) are still validated against OS argv capacity
+  (`SC_ARG_MAX`, minus env/headroom) so they cannot trigger raw `OSError:
+  Argument list too long` (T-1004).
 - `--max-tokens-per-run <n>` — T-960: per-run TOKEN circuit breaker for the
   `agy` channel, default 8,000,000 (`AI_ROUTER_MAX_TOKENS_PER_RUN` env var;
-  `0` disables). Unlike `--max-files`/`--max-input-bytes`, this does not
+  `0` disables and requires `--unlimited-tokens-reason "<text>"` — T-1005:
+  silent overspend is forbidden even by omission; empty/whitespace is
+  rejected and the reason is recorded in the audit ledger and surfaced by
+  `--scorecard`). Unlike `--max-files`/`--max-input-bytes`, this does not
   check the request before the call — it can't, the growth happens *inside*
   a single agy conversation via its own agentic exploration, not in what we
   send it. Instead `call_agy_print()` streams `agy --output-format
