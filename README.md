@@ -200,9 +200,14 @@ never consulted for it any more (T-915 phase C). A live, unlocked markdown
 file moving `max` out from under a concurrent allocation was the root cause
 traced by the `D-173`/`D-174`/`N-035` forensics; this is safe only because
 `seed` (below) keeps the ledger a superset of every manually-assigned
-registry id. `check` still parses the registry, so anything that slips
-through between seeds is still caught and reported, just never silently
-re-allocated. Every write (`next`, `seed`, `void`) is atomic: the new full
+registry id. `check` still parses the registry and also scans `<AGENT_PROJECTS_ROOT>/*/workspace/`
+(defaulting to `~/.local/share/agent-projects`), so anything that slips
+through between seeds is still caught and reported as `manually assigned`.
+Before `next` issues a candidate ID computed from the locked ledger, it runs the
+same read-only cross-project workspace scan (using alphanumeric ID boundaries
+and skipping binary files); if the candidate already appears in any project's
+`workspace/`, `next` records it with the same `VOID — ...` ledger row format
+as `void`, advances past it, and retries until a clean ID is found. Every write (`next`, `seed`, `void`) is atomic: the new full
 ledger content is written to a temp file in the same directory, `fsync`'d,
 then swapped into place with `os.replace()`. Locking uses a dedicated,
 never-replaced `ID-LEDGER.tsv.lock` sidecar rather than the ledger path

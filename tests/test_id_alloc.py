@@ -13,6 +13,7 @@ import id_alloc  # noqa: E402  (sys.path is set above so the src module resolves
 @pytest.fixture(autouse=True)
 def isolated_paths(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENT_MEMORY_DIR", str(tmp_path))
+    monkeypatch.setenv("AGENT_PROJECTS_ROOT", str(tmp_path / "projects"))
     yield tmp_path
 
 def test_concurrency(isolated_paths):
@@ -372,4 +373,109 @@ def test_void_rejects_flag_like_id(monkeypatch, capsys):
     assert exc.value.code != 0
     captured = capsys.readouterr()
     assert "--oops" in captured.err
+
+
+def test_next_clean_candidate_ignores_unrelated_prose_ids(isolated_paths):
+    ws = isolated_paths / "projects" / "other-proj" / "workspace"
+    ws.mkdir(parents=True)
+    note = ws / "note.md"
+    note_text = "Mentioning T-950 in prose does not allocate it.\n"
+    note.write_text(note_text, encoding="utf-8")
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = src_dir
+
+    res = subprocess.run(
+        [sys.executable, "-m", "id_alloc", "next", "T", "--intent", "clean candidate"],
+        env=env, capture_output=True, text=True, check=True,
+    )
+    assert res.stdout.strip() == "T-001"
+    ledger_lines = (isolated_paths / "ID-LEDGER.tsv").read_text(encoding="utf-8").splitlines()
+    assert len(ledger_lines) == 1
+    assert ledger_lines[0].startswith("T-001\t")
+    assert "T-950" not in "\n".join(ledger_lines)
+    assert note.read_text(encoding="utf-8") == note_text
+
+
+def test_next_skips_and_voids_workspace_collision_in_other_project(isolated_paths):
+    other_ws = isolated_paths / "projects" / "arix" / "workspace" / "notes"
+    other_ws.mkdir(parents=True)
+    collision_file = other_ws / "collision.md"
+    original_content = "Already used N-039 and N-040 here.\n"
+    collision_file.write_text(original_content, encoding="utf-8")
+
+    ledger_path = isolated_paths / "ID-LEDGER.tsv"
+    ledger_path.write_text("N-038\t2026-09-09T00:00:00Z\ttest\tprior\n", encoding="utf-8")
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = src_dir
+
+    res = subprocess.run(
+        [sys.executable, "-m", "id_alloc", "next", "N", "--intent", "after collision"],
+        env=env, capture_output=True, text=True, check=True,
+    )
+    assert res.stdout.strip() == "N-041"
+
+    lines = ledger_path.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 4
+    assert lines[1].startswith("N-039\t")
+    assert "\tVOID \u2014 workspace collision (" in lines[1]
+    assert "arix/workspace/notes/collision.md" in lines[1]
+    assert lines[2].startswith("N-040\t")
+    assert "\tVOID \u2014 workspace collision (" in lines[2]
+    assert lines[3].startswith("N-041\t")
+    # Workspace file must remain completely untouched (read-only scan).
+    assert collision_file.read_text(encoding="utf-8") == original_content
+
+
+def test_next_respects_id_boundaries_in_workspace_scan(isolated_paths):
+    ws = isolated_paths / "projects" / "other" / "workspace"
+    ws.mkdir(parents=True)
+    (ws / "longer.md").write_text("Tokens T-10070 and AT-1007 are not T-1007.\n".replace("are not T-1007", "are distinct"), encoding="utf-8")
+    (ws / "binary.dat").write_bytes(b"\x00\x01T-1007\x02\x00")
+
+    ledger_path = isolated_paths / "ID-LEDGER.tsv"
+    ledger_path.write_text("T-1006\t2026-09-09T00:00:00Z\ttest\tprior\n", encoding="utf-8")
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = src_dir
+
+    res = subprocess.run(
+        [sys.executable, "-m", "id_alloc", "next", "T", "--intent", "boundary check"],
+        env=env, capture_output=True, text=True, check=True,
+    )
+    assert res.stdout.strip() == "T-1007"
+    ledger_lines = ledger_path.read_text(encoding="utf-8").splitlines()
+    assert len(ledger_lines) == 2
+    assert "VOID" not in "\n".join(ledger_lines)
+
+
+def test_find_id_in_workspaces_matches_hyphen_suffix(isolated_paths):
+    ws = isolated_paths / "projects" / "proj" / "workspace" / "wo"
+    ws.mkdir(parents=True)
+    target = ws / "spec.md"
+    target.write_text("Ref: T-1007-fix and nothing else.\n", encoding="utf-8")
+
+    assert id_alloc.find_id_in_workspaces("T-1007", str(isolated_paths / "projects")) == str(target)
+    assert id_alloc.find_id_in_workspaces("T-100", str(isolated_paths / "projects")) is None
+
+
+def test_check_surfaces_workspace_only_ids(isolated_paths, capsys):
+    ws = isolated_paths / "projects" / "arix" / "workspace"
+    ws.mkdir(parents=True)
+    (ws / "note.md").write_text("Used T-002 and T-10070 here.\n", encoding="utf-8")
+    (ws / "bin.dat").write_bytes(b"\x00T-003\x00")
+
+    ledger_path = isolated_paths / "ID-LEDGER.tsv"
+    ledger_path.write_text("T-001\t2026-09-09T00:00:00Z\ttest\tissued\n", encoding="utf-8")
+
+    with pytest.raises(SystemExit) as exc:
+        id_alloc.cmd_check(None)
+    out = capsys.readouterr().out
+    assert exc.value.code == 1
+    assert "manually assigned: T-002" in out
+    assert "manually assigned: T-10070" in out
+    assert "manually assigned: T-1007\n" not in out
+    assert "manually assigned: T-003" not in out
+    assert "gap in sequence: T-002" not in out
 

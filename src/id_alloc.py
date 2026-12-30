@@ -64,6 +64,87 @@ def get_allowed_prefixes_and_regexes():
 def get_base_dir():
     return os.environ.get("AGENT_MEMORY_DIR", os.path.expanduser("~/.local/share/agent-projects/_memory"))
 
+def get_projects_root():
+    return os.environ.get("AGENT_PROJECTS_ROOT", os.path.expanduser("~/.local/share/agent-projects"))
+
+_SKIP_WORKSPACE_DIRS = {".git", ".venv", "__pycache__", "node_modules"}
+_SKIP_BINARY_EXTS = {
+    ".bin", ".db", ".dylib", ".exe", ".gif", ".gz", ".ico", ".jpeg", ".jpg",
+    ".mov", ".mp3", ".mp4", ".onnx", ".pdf", ".png", ".pyc", ".so", ".sqlite",
+    ".tar", ".ttf", ".webp", ".woff", ".woff2", ".zip",
+}
+
+def _iter_workspace_text_files(projects_root):
+    if not projects_root or not os.path.isdir(projects_root):
+        return
+    try:
+        entries = sorted(os.scandir(projects_root), key=lambda e: e.name)
+    except OSError:
+        return
+    for entry in entries:
+        if not entry.is_dir(follow_symlinks=False):
+            continue
+        ws_dir = os.path.join(entry.path, "workspace")
+        if not os.path.isdir(ws_dir):
+            continue
+        for root, dirs, files in os.walk(ws_dir, followlinks=False):
+            dirs[:] = sorted(d for d in dirs if d not in _SKIP_WORKSPACE_DIRS)
+            for fname in sorted(files):
+                _, ext = os.path.splitext(fname)
+                if ext.lower() in _SKIP_BINARY_EXTS:
+                    continue
+                yield os.path.join(root, fname)
+
+def _read_text_if_not_binary(path):
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+    except OSError:
+        return None, None
+    if b"\x00" in raw:
+        return None, None
+    return raw, raw.decode("utf-8", errors="ignore")
+
+def find_id_in_workspaces(candidate_id, projects_root=None):
+    """Return the first workspace file path containing candidate_id on real
+    alphanumeric id boundaries, or None. Read-only and skips binary files."""
+    if projects_root is None:
+        projects_root = get_projects_root()
+    needle = candidate_id.encode("ascii")
+    pattern = re.compile(rf"(?<![A-Za-z0-9]){re.escape(candidate_id)}(?![A-Za-z0-9])")
+    for path in _iter_workspace_text_files(projects_root):
+        try:
+            with open(path, "rb") as f:
+                raw = f.read()
+        except OSError:
+            continue
+        if needle not in raw or b"\x00" in raw:
+            continue
+        if pattern.search(raw.decode("utf-8", errors="ignore")):
+            return path
+    return None
+
+def scan_workspace_ids(projects_root=None):
+    """Return the set of allowed-prefix IDs found on real alphanumeric id
+    boundaries across <projects_root>/*/workspace/. Read-only."""
+    if projects_root is None:
+        projects_root = get_projects_root()
+    allowed_prefixes, _, _, _ = get_allowed_prefixes_and_regexes()
+    prefix_class = "".join(sorted(allowed_prefixes))
+    pattern = re.compile(rf"(?<![A-Za-z0-9])([{prefix_class}])-(\d+)(?![A-Za-z0-9])")
+    found = set()
+    for path in _iter_workspace_text_files(projects_root):
+        _, text = _read_text_if_not_binary(path)
+        if text is None:
+            continue
+        for match in pattern.finditer(text):
+            found.add(f"{match.group(1)}-{match.group(2)}")
+    return found
+
+def _append_void_row(text, full_id, who, reason):
+    now_str = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return text + f"{full_id}\t{now_str}\t{who}\tVOID \u2014 {reason}\n"
+
 def get_registry_path():
     return os.path.join(get_base_dir(), "REGISTRY-IDS.md")
 
@@ -200,21 +281,32 @@ def cmd_next(args):
 
     who = canonicalize_who(args.who or "unknown")
 
-    # max() comes only from the locked ledger (T-915 phase B/C). parse_registry()
-    # is deliberately NOT consulted here any more: a live, unlocked markdown file
-    # moving `max` out from under a concurrent `next` is the root cause the N-035/
-    # D-173/D-174 forensics trace this whole hardening back to. This is only safe
-    # because T-916's seed already backfilled every manually-assigned id from the
-    # registry into the ledger, and the SessionStart/SessionEnd hooks keep it that
-    # way -- parse_registry() still runs (via `check`) to catch anything that
-    # slips through between seeds.
+    # max() comes from the locked ledger (T-915 phase B/C), and each candidate
+    # is cross-checked against <projects_root>/*/workspace/ (T-1007) before
+    # issuance. parse_registry() is deliberately NOT consulted here: a live,
+    # unlocked markdown file moving `max` out from under a concurrent `next` is
+    # the root cause traced by N-035/D-173/D-174. Workspace hits are recorded
+    # with the same VOID row format used by cmd_void() and skipped.
+    projects_root = get_projects_root()
     with ledger_lock():
         text = _read_ledger_text()
         ledger_ids, max_nums, _ = parse_ledger(text)
         ledger_max = max_nums.get(prefix, 0)
 
         next_num = ledger_max + 1
-        next_id = f"{prefix}-{next_num:03d}"
+        while True:
+            next_id = f"{prefix}-{next_num:03d}"
+            hit = find_id_in_workspaces(next_id, projects_root=projects_root)
+            if hit is None:
+                break
+            rel_hit = os.path.relpath(hit, projects_root)
+            text = _append_void_row(
+                text,
+                next_id,
+                who,
+                f"workspace collision ({rel_hit})",
+            )
+            next_num += 1
 
         now_str = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         row = f"{next_id}\t{now_str}\t{who}\t{intent}\n"
@@ -227,20 +319,23 @@ MAX_GAPS_SHOWN = 10
 
 def cmd_check(args):
     registry_ids = parse_registry()
+    workspace_ids = scan_workspace_ids()
     text = _read_ledger_text()
     ledger_ids, max_nums, duplicates = parse_ledger(text)
 
-    manual = []
-    for full_id in registry_ids:
-        if full_id not in ledger_ids:
-            manual.append(full_id)
-            
-    # A gap is a number nobody ever took. An ID that lives in the registry but not
-    # yet in the ledger is already reported as "manually assigned" above, so it must
-    # not be counted a second time here -- otherwise a fresh ledger reports every
-    # historical number as missing and buries the two findings that matter.
+    manual = sorted(
+        full_id
+        for full_id in (set(registry_ids) | workspace_ids)
+        if full_id not in ledger_ids
+    )
+
+    # A gap is a number nobody ever took. An ID that lives in the registry or
+    # a workspace file but not yet in the ledger is already reported as
+    # "manually assigned" above, so it must not be counted a second time here
+    # -- otherwise a fresh ledger reports every historical number as missing and
+    # buries the two findings that matter.
     allowed_prefixes, id_regex, _, _ = get_allowed_prefixes_and_regexes()
-    known = set(ledger_ids) | set(registry_ids)
+    known = set(ledger_ids) | set(registry_ids) | workspace_ids
     gaps = []
     for p in allowed_prefixes:
         nums = sorted(int(id_regex.fullmatch(k).group(2)) for k in known if k.startswith(p + "-"))
@@ -309,10 +404,7 @@ def cmd_void(args):
             print(f"cannot void {full_id}: not in ledger", file=sys.stderr)
             sys.exit(3)
 
-        now_str = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        row = f"{full_id}\t{now_str}\t{who}\tVOID \u2014 {reason}\n"
-
-        _atomic_write_ledger(text + row)
+        _atomic_write_ledger(_append_void_row(text, full_id, who, reason))
 
 def main():
     parser = argparse.ArgumentParser(prog="id_alloc")
