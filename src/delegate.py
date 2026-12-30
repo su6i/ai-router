@@ -123,12 +123,13 @@ class RedactingFilter(logging.Filter):
         return True
 
 class ProviderError(Exception):
-    def __init__(self, model, status, short_reason):
+    def __init__(self, model, status, short_reason, quota_annotated: bool = False):
         short_reason = _redact(short_reason)
         super().__init__(f"{model} failed: HTTP {status} ({short_reason})")
         self.model = model
         self.status = status
         self.short_reason = short_reason
+        self.quota_annotated = quota_annotated
 
 
 # The install dirs `_cli_bin` falls back to when PATH is thin, in search order.
@@ -2105,10 +2106,90 @@ AGY_NO_TOOLS_ADDENDUM = (
 _LAST_AGY_NUM_TURNS: int | None = None
 _LAST_AGY_DURATION_S: float | None = None
 
+def _classify_agy_timeout(timeout_s: float, model_name: str | None = None,
+                          channel: str = "agy",
+                          cache_path: Path | str | None = None) -> tuple[str, bool]:
+    """Enrich an agy print-mode TIMEOUT message using T-1000's cached quota probe.
+
+    Reads ONLY `<vault>/data/quota_probe.json` (or `cache_path` if injected for
+    tests). Never writes the cache and never calls `agy` to probe.
+
+    Returns (short_reason, quota_annotated):
+    - Missing or unreadable cache file -> plain unenriched message, False (fail-open).
+    - Fresh cached probe (within TTL) showing exhausted/unreachable -> quota message, True.
+    - Existing readable cache with ok/stale/unmatched entry -> cause-unknown message, False.
+    """
+    plain = f"print mode exceeded {timeout_s}s"
+    probe_cache_path = Path(cache_path) if cache_path is not None else (_vault_root() / "data" / "quota_probe.json")
+    if not probe_cache_path.exists():
+        return plain, False
+    try:
+        data = json.loads(probe_cache_path.read_text())
+    except Exception:
+        return plain, False
+    if not isinstance(data, dict):
+        return plain, False
+
+    unknown_msg = (
+        f"TIMEOUT (cause unknown — run --quota to check whether this was a quota hang): "
+        f"print mode exceeded {timeout_s}s"
+    )
+    probed_at_str = data.get("probed_at")
+    if not probed_at_str or not isinstance(probed_at_str, str):
+        return unknown_msg, False
+    try:
+        ttl = load_delegation_policy().get("probe_cache_ttl_s", 300)
+    except Exception:
+        ttl = 300
+    try:
+        probed_at = datetime.fromisoformat(probed_at_str)
+        if probed_at.tzinfo is None:
+            probed_at = probed_at.replace(tzinfo=timezone.utc)
+        age = (datetime.now(timezone.utc) - probed_at).total_seconds()
+    except Exception:
+        return unknown_msg, False
+    if age > ttl:
+        return unknown_msg, False
+
+    ladder = data.get("ladder") or []
+    channel_rungs = [
+        r for r in ladder
+        if isinstance(r, dict) and r.get("channel") == channel
+    ]
+    matched_rungs = []
+    if model_name:
+        for r in channel_rungs:
+            rm = r.get("model")
+            if rm == model_name:
+                matched_rungs.append(r)
+                continue
+            if rm and rm in MODELS and MODELS[rm].get("api") == model_name:
+                matched_rungs.append(r)
+                continue
+            if rm:
+                try:
+                    if resolve_model(rm) == model_name:
+                        matched_rungs.append(r)
+                except Exception:
+                    pass
+    candidates = matched_rungs if matched_rungs else channel_rungs
+    for r in candidates:
+        state = str(r.get("status") or "").lower()
+        if state in ("exhausted", "unreachable"):
+            label = f"agy/{model_name}" if model_name else f"agy/{channel}"
+            return (
+                f"TIMEOUT (likely QUOTA — cached probe at {probed_at_str} showed "
+                f"{label} {state}): print mode exceeded {timeout_s}s",
+                True,
+            )
+    return unknown_msg, False
+
+
 def call_agy_print(prompt: str, model_name: str, project_root: Path,
                     timeout_s: int = AGY_WORKER_TIMEOUT_S,
                     conversation_id: str | None = None,
-                    max_tokens_per_run: int | None = None):
+                    max_tokens_per_run: int | None = None,
+                    quota_cache_path: Path | str | None = None):
     """Invoke `agy` in headless print mode as a pure TEXT GENERATOR for the
     worker protocol (SPEC v1 / PATCH protocol). The router — not agy — is
     the only writer: parse_worker_response() + _write_files()/_apply_patches()
@@ -2240,7 +2321,10 @@ def call_agy_print(prompt: str, model_name: str, project_root: Path,
             f"(AI_ROUTER_MAX_TOKENS_PER_RUN env var, or --max-tokens-per-run, to raise it for one call)"
         )
     elif watchdog_state["timeout"]:
-        raise ProviderError("agy", "TIMEOUT", f"print mode exceeded {timeout_s}s")
+        reason, quota_annotated = _classify_agy_timeout(
+            timeout_s, model_name=model_name, channel="agy", cache_path=quota_cache_path
+        )
+        raise ProviderError("agy", "TIMEOUT", reason, quota_annotated=quota_annotated)
     elif proc.returncode != 0:
         reason = (stderr_out or "".join(raw_tail) or "").strip()[:500]
         raise ProviderError("agy", proc.returncode, reason)
@@ -2718,13 +2802,38 @@ def _enforce_verify_and_cap(files_arg: str, allow_write_arg: str, verify_cmd: st
                              no_verify_reason: str | None, max_files: int | None,
                              project_root: Path | None = None,
                              max_input_bytes: int | None = None,
-                             is_research: bool = False) -> None:
+                             is_research: bool = False,
+                             model: str | None = None,
+                             via: str | None = None) -> None:
     """T-954 mechanical pre-call gate. MUST be the first thing a delegation
     entry point does — before check_budget, before resolve_model, before any
     provider call. Raises ValueError (never sys.exit — callers already catch
     ValueError and turn it into a clean CLI/MCP error) so the cost of a
     rejected run is exactly zero tokens.
     """
+    _gate_t0 = time.time()
+
+    def _log_rejected(reason: str) -> None:
+        try:
+            proj, cmt = project_info()
+        except Exception:
+            proj, cmt = ("unknown", "unknown")
+        try:
+            resolved_m = resolve_model(model) if model else "unknown"
+        except Exception:
+            resolved_m = model or "unknown"
+        root_str = str(Path(project_root).resolve()) if project_root else str(Path.cwd().resolve())
+        try:
+            _write_worker_audit(
+                resolved_m, resolved_m, proj, cmt, [], [],
+                verify_cmd, "REJECTED", 0, 0.0, via=via,
+                cost_unknown=False, latency_s=time.time() - _gate_t0,
+                no_verify_reason=no_verify_reason, workdir=root_str,
+                error_reason=reason,
+            )
+        except Exception as log_err:
+            logger.warning(f"Could not write REJECTED ledger row: {log_err}")
+
     if no_verify_reason is not None and not no_verify_reason.strip():
         raise ValueError(
             "--no-verify-reason was given but is empty/whitespace — give a "
@@ -2744,7 +2853,7 @@ def _enforce_verify_and_cap(files_arg: str, allow_write_arg: str, verify_cmd: st
     rel_files = [f.strip() for f in (files_arg or "").split(",") if f.strip()]
     cap = _resolve_max_files_per_run(max_files)
     if len(rel_files) > cap:
-        raise ValueError(
+        msg = (
             f"{len(rel_files)} files requested in one delegation, over the cap of "
             f"{cap} (AI_ROUTER_MAX_FILES_PER_RUN env var, or --max-files to "
             f"override this one call). Split the work into smaller, "
@@ -2752,6 +2861,8 @@ def _enforce_verify_and_cap(files_arg: str, allow_write_arg: str, verify_cmd: st
             f"the thread across large fan-outs (rule 070 evidence: Arix Sense "
             f"0005, 13 blocking defects)."
         )
+        _log_rejected(msg)
+        raise ValueError(msg)
 
     # Input-size cap (T-959). Files are read from disk by the worker, so their
     # on-disk size is what actually reaches the provider. stat() only — never
@@ -2774,7 +2885,7 @@ def _enforce_verify_and_cap(files_arg: str, allow_write_arg: str, verify_cmd: st
         if total > byte_cap:
             worst = ", ".join(f"{r} ({n // 1024} KB)"
                               for r, n in sorted(sized, key=lambda x: -x[1])[:3])
-            raise ValueError(
+            msg = (
                 f"this delegation would send {total // 1024} KB of files to the "
                 f"worker, over the cap of {byte_cap // 1024} KB "
                 f"(AI_ROUTER_MAX_INPUT_BYTES_PER_RUN env var, or --max-input-bytes "
@@ -2783,6 +2894,8 @@ def _enforce_verify_and_cap(files_arg: str, allow_write_arg: str, verify_cmd: st
                 f"whole file — T-959: input size, not retry count, is what burned "
                 f"93% of two days of agy quota on 2026-09-06."
             )
+            _log_rejected(msg)
+            raise ValueError(msg)
 
 
 def _get_channel_system_prompt(model: str) -> str:
@@ -3142,6 +3255,26 @@ def _worker_delegate_inner(task: str, model: str, files_arg: str, allow_write_ar
 
     cur_channel = channel or ("agy" if spec.get("provider") == "agy_cli" else get_model_channel(model))
     cur_cost = "free" if (spec.get("provider") == "agy_cli" or (spec.get("cin", 0) == 0 and spec.get("cout", 0) == 0)) else "paid"
+    written_so_far: list[tuple[str, int]] = []
+    patched_so_far: list[tuple[str, int, str]] = []
+    attempt_ref = [1]
+
+    def _log_timeout(err: ProviderError) -> None:
+        is_quota = bool(getattr(err, "quota_annotated", False))
+        v_status = "TIMEOUT_QUOTA" if is_quota else "TIMEOUT"
+        partial_written = written_so_far + [(p, sz) for p, sz, _ in patched_so_far]
+        try:
+            _write_worker_audit(
+                model, echoed_model, project, commit, partial_written, [],
+                verify_cmd, v_status, attempt_ref[0], total_cost, via=via,
+                cost_unknown=False, pin=total_pin, pout=total_pout, cache=total_cache,
+                latency_s=time.time() - _worker_t0, no_verify_reason=no_verify_reason,
+                workdir=str(project_root.resolve()),
+                channel=cur_channel, ladder_rung=ladder_rung,
+                fallback_reason=fallback_reason, error_reason=str(err),
+            )
+        except Exception as log_err:
+            logger.warning(f"Could not write {v_status} ledger row: {log_err}")
 
     def call_once():
         nonlocal total_cost, total_pin, total_pout, total_cache, echoed_model
@@ -3150,13 +3283,16 @@ def _worker_delegate_inner(task: str, model: str, files_arg: str, allow_write_ar
             try:
                 answer, echoed, _rid, pin, pout, cache, _cache_miss = caller(spec, key, history, WORKER_PROTOCOL_SYSTEM)
             except ProviderError as e:
+                is_timeout = (getattr(e, "status", None) == "TIMEOUT") or ("timeout" in str(e).lower())
+                if is_timeout:
+                    _log_timeout(e)
                 # Only translate into the ladder's QUOTA_EXHAUSTED protocol when this
                 # dispatch actually came from a recognized worker_ladder rung (ladder_rung
                 # is not None). A model that isn't on the configured $0 ladder keeps the
                 # pre-existing owner-decree-2026-07-27 "no automatic paid fallback"
                 # behavior unchanged, even when its error text happens to mention quota.
                 if ladder_rung is not None:
-                    if "timeout" in str(e).lower():
+                    if is_timeout:
                         _record_channel_quota_exhausted(cur_channel, model, resets_in=None)
                         raise QuotaExhaustedError(format_quota_exhausted(cur_channel, model, None)) from e
                     resets_in = _parse_reset_duration(str(e))
@@ -3201,6 +3337,8 @@ def _worker_delegate_inner(task: str, model: str, files_arg: str, allow_write_ar
     )
     written, rejected = _write_files(files, project_root, allow_patterns, allow_full_rewrite)
     patched, patch_rejected = _apply_patches(patches, project_root, allow_patterns)
+    written_so_far.extend(written)
+    patched_so_far.extend(patched)
     rejected.extend(patch_rejected)
     total_files = len(files) + len(patches)
 
@@ -3228,6 +3366,7 @@ def _worker_delegate_inner(task: str, model: str, files_arg: str, allow_write_ar
                 send_delta_only[0] = True
                 try:
                     attempt += 1
+                    attempt_ref[0] = attempt
                     answer = call_once()
                 finally:
                     send_delta_only[0] = False
@@ -3236,6 +3375,7 @@ def _worker_delegate_inner(task: str, model: str, files_arg: str, allow_write_ar
                                 "content": f"verify failed:\n{_tail_lines(output, 40)}\n"
                                            f"fix the files and re-emit the full FILE/PATCH protocol."})
                 attempt += 1
+                attempt_ref[0] = attempt
                 answer = call_once()
                 
             history.append({"role": "assistant", "content": answer})
@@ -3253,6 +3393,8 @@ def _worker_delegate_inner(task: str, model: str, files_arg: str, allow_write_ar
                 more_rejected.extend(more_patch_rejected)
                 written.extend(more_written)
                 patched.extend(more_patched)
+                written_so_far.extend(more_written)
+                patched_so_far.extend(more_patched)
                 rejected.extend(more_rejected)
                 total_files += len(retry_files) + len(retry_patches)
 
@@ -3318,7 +3460,8 @@ def _write_worker_audit(model, echoed, project, commit, written, rejected,
                         agy_conversation_id=None, agy_num_turns=None, agy_duration_s=None,
                         pin=0, pout=0, cache=0, latency_s=None, cost_usd_equiv=None,
                         cost_equiv_basis=None, no_verify_reason=None, workdir=None,
-                        channel=None, ladder_rung=None, fallback_reason=None):
+                        channel=None, ladder_rung=None, fallback_reason=None,
+                        error_reason=None):
     audit_file = AUDIT
     audit_file.parent.mkdir(parents=True, exist_ok=True)
     rec = {
@@ -3340,7 +3483,7 @@ def _write_worker_audit(model, echoed, project, commit, written, rejected,
             for p, reason in rejected
         ],
         "verify_cmd": verify_cmd, "verify_status": verify_status,
-        "verify_present": verify_status != "SKIPPED",
+        "verify_present": verify_status not in ("SKIPPED", "TIMEOUT", "TIMEOUT_QUOTA", "REJECTED"),
         "no_verify_reason": no_verify_reason,
         "files_written_count": len(written),
         "attempts": attempts,
@@ -3374,6 +3517,8 @@ def _write_worker_audit(model, echoed, project, commit, written, rejected,
         rec["cost_usd_equiv"] = cost_usd_equiv
     if cost_equiv_basis is not None:
         rec["cost_equiv_basis"] = cost_equiv_basis
+    if error_reason is not None:
+        rec["error_reason"] = _redact(error_reason)
     with audit_file.open("a") as fh:
         fh.write(json.dumps(rec) + "\n")
 
@@ -3420,7 +3565,8 @@ def worker_delegate(task: str, model: str, files_arg: str, allow_write_arg: str,
                      max_input_bytes: int | None = None,
                      max_tokens_per_run: int | None = None) -> str:
     _enforce_verify_and_cap(files_arg, allow_write_arg, verify_cmd, no_verify_reason,
-                            max_files, project_root, max_input_bytes)
+                            max_files, project_root, max_input_bytes,
+                            model=model, via=via)
     # Resolve here, not only in the CLI: `agy` stopped being a MODELS key when
     # the catalog was opened (it is now an ALIAS for gemini-3.1-pro-high), and
     # callers that bypass the CLI — the MCP server above all — hand us the raw

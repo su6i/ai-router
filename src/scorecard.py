@@ -72,6 +72,9 @@ def show_scorecard(audit_path, since: str | None = None) -> str:
     unsigned_count = 0
     ladder_tracked_runs = 0
     ladder_fallback_runs = 0
+    total_timeouts = 0
+    total_timeout_quota = 0
+    total_rejected = 0
 
     with path.open("r", encoding="utf-8") as f:
         for line in f:
@@ -115,6 +118,9 @@ def show_scorecard(audit_path, since: str | None = None) -> str:
                 "unverified_count": 0,
                 "verify_pass": 0,
                 "verify_total": 0,
+                "timeouts": 0,
+                "timeout_quota": 0,
+                "rejected": 0,
                 "attempts_sum": 0.0,
                 "attempts_count": 0,
                 "self_fix_rounds_total": 0,
@@ -142,21 +148,31 @@ def show_scorecard(audit_path, since: str | None = None) -> str:
                     ladder_fallback_runs += 1
 
             v_status = rec.get("verify_status")
-            if isinstance(v_status, str):
-                v_status_upper = v_status.upper()
-                if v_status_upper in ("PASS", "FAIL"):
-                    stats["verify_total"] += 1
-                    if v_status_upper == "PASS":
-                        stats["verify_pass"] += 1
+            v_status_upper = v_status.upper() if isinstance(v_status, str) else ""
+            if v_status_upper in ("PASS", "FAIL"):
+                stats["verify_total"] += 1
+                if v_status_upper == "PASS":
+                    stats["verify_pass"] += 1
+            elif v_status_upper == "TIMEOUT":
+                stats["timeouts"] += 1
+                total_timeouts += 1
+            elif v_status_upper == "TIMEOUT_QUOTA":
+                stats["timeouts"] += 1
+                stats["timeout_quota"] += 1
+                total_timeouts += 1
+                total_timeout_quota += 1
+            elif v_status_upper == "REJECTED":
+                stats["rejected"] += 1
+                total_rejected += 1
 
-            if mode in ("worker", "agent"):
+            if mode in ("worker", "agent") and v_status_upper not in ("TIMEOUT", "TIMEOUT_QUOTA", "REJECTED"):
                 stats["code_runs"] += 1
                 verify_present = rec.get("verify_present")
                 if verify_present is None:
                     # Backward compat for a pre-T-954 ledger row: it has no
                     # verify_present key at all, but its verify_status field
                     # already tells us the same thing (SKIPPED == unverified).
-                    verify_present = isinstance(v_status, str) and v_status.upper() in ("PASS", "FAIL")
+                    verify_present = v_status_upper in ("PASS", "FAIL")
                 if not verify_present:
                     stats["unverified_count"] += 1
 
@@ -208,7 +224,7 @@ def show_scorecard(audit_path, since: str | None = None) -> str:
         return "(no scorecard data yet)"
 
     headers = [
-        "model", "runs", "verify_pass", "%unverified", "avg_attempts", "self_fix_rate",
+        "model", "runs", "verify_pass", "%unverified", "timeouts", "avg_attempts", "self_fix_rate",
         "avg_latency_s", "in_tokens", "out_tokens", "tok/run", "real_usd", "equiv_usd", "quality"
     ]
     rows = []
@@ -219,6 +235,9 @@ def show_scorecard(audit_path, since: str | None = None) -> str:
             "unverified_count": 0,
             "verify_pass": 0,
             "verify_total": 0,
+            "timeouts": 0,
+            "timeout_quota": 0,
+            "rejected": 0,
             "attempts_sum": 0.0,
             "attempts_count": 0,
             "self_fix_rounds_total": 0,
@@ -242,6 +261,14 @@ def show_scorecard(audit_path, since: str | None = None) -> str:
         col_runs = str(s["runs"])
         col_verify = f"{(s['verify_pass'] / s['verify_total'] * 100):.1f}%" if s["verify_total"] > 0 else "-"
         col_unverified = f"{(s['unverified_count'] / s['code_runs'] * 100):.1f}%" if s["code_runs"] > 0 else "-"
+        if s["timeouts"] > 0:
+            col_timeouts = (
+                f"{s['timeouts']} (quota:{s['timeout_quota']})"
+                if s["timeout_quota"] > 0
+                else str(s["timeouts"])
+            )
+        else:
+            col_timeouts = "-"
         col_attempts = f"{(s['attempts_sum'] / s['attempts_count']):.2f}" if s["attempts_count"] > 0 else "-"
         col_self_fix = (
             f"{(s['self_fix_rounds_triggered'] / s['self_fix_rounds_total'] * 100):.1f}%"
@@ -266,7 +293,7 @@ def show_scorecard(audit_path, since: str | None = None) -> str:
         col_quality = f"{(sum(q_list) / len(q_list)):.2f} (n={len(q_list)})" if q_list else "-"
 
         rows.append([
-            col_model, col_runs, col_verify, col_unverified, col_attempts, col_self_fix,
+            col_model, col_runs, col_verify, col_unverified, col_timeouts, col_attempts, col_self_fix,
             col_latency, col_in, col_out, col_tok_per_run, col_real, col_equiv, col_quality
         ])
 
@@ -286,6 +313,14 @@ def show_scorecard(audit_path, since: str | None = None) -> str:
         pct = ladder_fallback_runs / ladder_tracked_runs * 100
         table_lines.append(
             f"Ladder fallbacks (off primary $0 rung): {ladder_fallback_runs}/{ladder_tracked_runs} ({pct:.1f}%)"
+        )
+    if total_timeouts > 0:
+        table_lines.append(
+            f"Timeouts (excluded from verify_pass): {total_timeouts} (quota-annotated: {total_timeout_quota})"
+        )
+    if total_rejected > 0:
+        table_lines.append(
+            f"Rejected pre-dispatch (excluded from verify_pass): {total_rejected}"
         )
 
     return "\n".join(table_lines)

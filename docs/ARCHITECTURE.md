@@ -271,6 +271,40 @@ The worker ladder and layer-2 guard rules live in
   `fallback_reason`; `--scorecard` prints a footer showing how often runs fell
   back off the primary `$0` rung.
 
+### `agy` print-mode TIMEOUT classification, dispatch sizing & failure ledger rows (T-1001)
+
+- **Read-only quota-cache enrichment:** when `call_agy_print()` hits its
+  watchdog timeout and raises `ProviderError("agy", "TIMEOUT", ...)`,
+  `_classify_agy_timeout()` **reads, never writes**, T-1000's cached
+  `<vault>/data/quota_probe.json` file and never invokes `agy` to probe:
+  - Missing or unreadable cache file: fails open to the plain unenriched
+    message (`print mode exceeded {timeout_s}s`).
+  - Fresh cached probe (within `probe_cache_ttl_s`) showing the channel as
+    `exhausted` or `unreachable`: enriches the message to
+    `TIMEOUT (likely QUOTA — cached probe at <ts> showed agy/<model> <state>): print mode exceeded {timeout_s}s`
+    and sets `quota_annotated=True` on the `ProviderError`.
+  - Readable cache showing `ok` (or stale / no matching fresh
+    `exhausted`/`unreachable` entry): enriches the message to
+    `TIMEOUT (cause unknown — run --quota to check whether this was a quota hang): print mode exceeded {timeout_s}s`.
+- **Dispatch sizing (rule of thumb, not auto-scaled):** `AGY_WORKER_TIMEOUT_S`
+  defaults to `600s` (measured 2026-09-06 across 495 worker runs:
+  `p50=67.7s`, `p75=139s`, `p90=248.1s`, `p95=319s`, `p99=531.7s`,
+  `max=1068.1s`). Rather than auto-scaling timeouts by file count, layer-2
+  dispatchers should keep `agy` dispatches to a single file whenever possible,
+  or raise `AI_ROUTER_AGY_WORKER_TIMEOUT_S` / `timeout_s` and
+  `--max-tokens-per-run` up front for known multi-file dispatches instead of
+  discovering the cap by hitting a silent timeout.
+- **Audit ledger & scorecard separation:** `_worker_delegate_inner()` now
+  writes an audit row before re-raising on any `TIMEOUT`
+  (`verify_status="TIMEOUT_QUOTA"` when quota-annotated, `"TIMEOUT"` otherwise,
+  including `latency_s`, `quota_channel`, `files_written`, and `error_reason`).
+  `_enforce_verify_and_cap()` writes a row with `verify_status="REJECTED"`,
+  `latency_s`, `files_written=[]`, and `error_reason` before raising
+  `ValueError` on input-size or file-count cap rejections. `src/scorecard.py`
+  keeps `TIMEOUT`, `TIMEOUT_QUOTA`, and `REJECTED` distinct from `FAIL` and
+  excludes them from `verify_pass` and `%unverified`, surfacing timeout and
+  quota-annotated timeout counts visibly in the `timeouts` column and footer.
+
 ## 6. Pre-router (mechanical delegation)
 
 Two mechanisms so grunt work leaves Opus *without* being asked each time:
