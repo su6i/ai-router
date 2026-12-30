@@ -55,6 +55,99 @@ def record_review_score(audit_path, model: str, quality: int, note: str,
     return rec
 
 
+def has_review_score(audit_path: Path | str, task_id: str) -> dict:
+    """Check whether `audit_path` contains a valid D-233 review score for `task_id`.
+
+    Matches JSONL rows with:
+    - ``mode == "review"``
+    - attributed ``by`` (non-empty string, not ``"unattributed"``)
+    - integer ``quality`` in ``QUALITY_MIN..QUALITY_MAX`` (booleans rejected)
+    - ``task`` matching ``task_id`` case-insensitively after ``.strip()``
+
+    Malformed JSON lines are skipped safely. Returns a dict with ``ok``,
+    ``task_id``, ``count``, ``latest``, ``reason``, and ``detail``.
+    """
+    raw_task = task_id if isinstance(task_id, str) else ""
+    cleaned = raw_task.strip()
+    target = cleaned.lower()
+    if not target:
+        return {
+            "ok": False,
+            "task_id": "",
+            "count": 0,
+            "latest": None,
+            "reason": "empty_task_id",
+            "detail": "task_id must be a non-empty string",
+        }
+
+    path = Path(audit_path)
+    if not path.exists():
+        return {
+            "ok": False,
+            "task_id": cleaned,
+            "count": 0,
+            "latest": None,
+            "reason": "missing_audit_log",
+            "detail": f"audit log not found: {path}",
+        }
+
+    matches: list[dict] = []
+    with path.open("r", encoding="utf-8") as f:
+        for line in f:
+            line_str = line.strip()
+            if not line_str:
+                continue
+            try:
+                rec = json.loads(line_str)
+            except (json.JSONDecodeError, ValueError):
+                continue
+            if not isinstance(rec, dict):
+                continue
+            if rec.get("mode") != "review":
+                continue
+            by = rec.get("by")
+            if not isinstance(by, str) or not by.strip() or by.strip() == "unattributed":
+                continue
+            quality = rec.get("quality")
+            if (
+                isinstance(quality, bool)
+                or not isinstance(quality, int)
+                or not (QUALITY_MIN <= quality <= QUALITY_MAX)
+            ):
+                continue
+            rec_task = rec.get("task")
+            if not isinstance(rec_task, str) or rec_task.strip().lower() != target:
+                continue
+            matches.append(rec)
+
+    if not matches:
+        return {
+            "ok": False,
+            "task_id": cleaned,
+            "count": 0,
+            "latest": None,
+            "reason": "no_matching_score",
+            "detail": f"no valid D-233 review score row for task '{cleaned}' in {path}",
+        }
+
+    latest = matches[-1]
+    return {
+        "ok": True,
+        "task_id": cleaned,
+        "count": len(matches),
+        "latest": {
+            "ts": str(latest.get("ts", "")),
+            "model": str(latest.get("model_asked") or latest.get("model") or ""),
+            "quality": latest.get("quality"),
+            "task": str(latest.get("task", "")),
+            "by": str(latest.get("by", "")),
+            "note": str(latest.get("note", "")),
+        },
+        "reason": "ok",
+        "detail": f"found {len(matches)} valid review score row(s) for task '{cleaned}'",
+    }
+
+
 def show_scorecard(audit_path, since: str | None = None) -> str:
     """Return the per-model comparison table as plain text.
 

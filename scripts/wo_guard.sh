@@ -12,7 +12,8 @@
 # Usage (put it FIRST in --verify, chained with &&):
 #
 #   scripts/wo_guard.sh --repo <abs-path> --branch <name> --base <sha> \
-#       [--once <file>:<regex>:<n>]... [--require-commit] [--then <command>]
+#       [--once <file>:<regex>:<n>]... [--require-commit] \
+#       [--require-score <TASK_ID> [--audit-log <path>]] [--then <command>]
 #
 # The receipt printed at the end is the only numeric claim the architect
 # accepts: it is measured here, not narrated by the model.
@@ -20,6 +21,7 @@
 set -uo pipefail
 
 REPO=""; BRANCH=""; BASE=""; THEN=""; ONCE=(); REQUIRE_COMMIT=0
+SCORE_TASK=""; AUDIT_LOG=""
 
 die() { printf '\n❌ WO-GUARD FAILED: %s\n' "$1" >&2; exit 1; }
 
@@ -30,6 +32,8 @@ while [ $# -gt 0 ]; do
     --base)   BASE="${2:?--base needs a sha}"; shift 2 ;;
     --once)   ONCE+=("${2:?--once needs file:regex:n}"); shift 2 ;;
     --require-commit) REQUIRE_COMMIT=1; shift ;;
+    --require-score)  SCORE_TASK="${2:?--require-score needs a task id}"; shift 2 ;;
+    --audit-log)      AUDIT_LOG="${2:?--audit-log needs a path}"; shift 2 ;;
     --then)   shift; THEN="$*"; break ;;
     *) die "unknown argument: $1" ;;
   esac
@@ -108,6 +112,23 @@ if [ "$REQUIRE_COMMIT" -eq 1 ] && [ "$COMMITS" -eq 0 ]; then
     WORKER-RULES rule 3 forbids workers from committing; layer 2 or the architect must commit before closing."
 fi
 
+# 7. D-233 review score gate (T-985). Optional: omitting --require-score keeps
+#    legacy behavior unchanged (score_present=skipped).
+SCORE_PRESENT="skipped"
+if [ -n "$SCORE_TASK" ]; then
+  command -v python3 >/dev/null 2>&1 || die "python3 is required for --require-score"
+  [ -f "$SCRIPT_DIR/score_guard.py" ] || die "score_guard.py not found next to wo_guard.sh: $SCRIPT_DIR/score_guard.py"
+  SCORE_ARGS=(--task "$SCORE_TASK")
+  if [ -n "$AUDIT_LOG" ]; then
+    SCORE_ARGS+=(--audit-log "$AUDIT_LOG")
+  fi
+  SCORE_OUTPUT="$(python3 "$SCRIPT_DIR/score_guard.py" "${SCORE_ARGS[@]}" 2>&1)" || \
+    die "missing valid D-233 review score for task '$SCORE_TASK':
+$(printf '%s\n' "$SCORE_OUTPUT" | sed 's/^/    /')"
+  printf '%s\n' "$SCORE_OUTPUT"
+  SCORE_PRESENT="1"
+fi
+
 emit_receipt() {
   printf '\n===WO-GUARD-RECEIPT===\n'
   printf 'repo=%s\n' "$REPO"
@@ -117,6 +138,8 @@ emit_receipt() {
   printf 'commits_on_top_of_base=%s\n' "$COMMITS"
   printf 'files_changed_vs_base=%s\n' "$FILES_CHANGED"
   printf 'uncommitted_paths=%s\n' "$UNCOMMITTED"
+  printf 'score_task=%s\n' "${SCORE_TASK:-none}"
+  printf 'score_present=%s\n' "$SCORE_PRESENT"
   printf 'verify_exit=%s\n' "$1"
   printf '===END-WO-GUARD-RECEIPT===\n'
 }

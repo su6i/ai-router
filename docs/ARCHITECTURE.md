@@ -293,6 +293,15 @@ a single finding (`same finding as wo_guard.sh step 5 in verify output below`).
 `wo_guard.sh` step 5 remains intact as a secondary, layer-2-wired defense for
 git commits.
 
+**T-985: Opt-in D-233 review score gate in `scripts/wo_guard.sh`.**
+`src/scorecard.py` exposes the stdlib-only `has_review_score(audit_path, task_id)`
+helper, wrapped by `scripts/score_guard.py` and wired into `wo_guard.sh` step 7
+via `--require-score <TASK_ID>` (optional `--audit-log <path>` override). When
+passed, closing fails non-zero with an actionable `delegate.py --score` command
+unless `audit.log` contains an attributed `mode="review"` row with integer
+`quality` in `1..5` matching `<TASK_ID>` (case-insensitive). The guard receipt
+reports `score_task=<TASK_ID|none>` and `score_present=<1|skipped>`.
+
 Escalation ladder for a coding task:
 `agy (default) → deepseek-flash → deepseek-pro → sonnet-5 → opus-4.8 (me) → fable-5`.
 Each step only if the previous output fails review.
