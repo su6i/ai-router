@@ -717,6 +717,7 @@ first in the verify chain:
 ```bash
 scripts/wo_guard.sh --repo /abs/path/to/repo --branch fix/the-task --base <sha> \
   --once 'src/mod.py:^SENTINEL =:1' \
+  --require-commit \
   --then 'uv run --directory /abs/path/to/repo pytest -q'
 ```
 
@@ -724,14 +725,23 @@ It refuses to pass when HEAD is not the branch the task named, when that branch
 does not descend from `--base` (a stale cut silently reverts whatever landed in
 between), when conflict markers or unresolved paths remain, when a `--once`
 pattern does not occur exactly the stated number of times — the cheap check for
-a patch applied twice — or when any changed file lost ZWNJ (U+200C, نیم‌فاصله)
-characters versus `--base` (`scripts/zwnj_guard.py`, run automatically, no flag
-needed) — the cheap check for a worker silently mangling Persian half-spaces
-while editing a file (real incident: `fix/du-naming-and-interim-track`,
-ApplyForge, restored by hand). On success it prints a `===WO-GUARD-RECEIPT===`
-block of measured facts (branch, base, head, commit count, files changed,
-verify exit), preceded by a `===ZWNJ-GUARD-RECEIPT===` block of per-file ZWNJ
-counts. Treat the receipts as the numbers, and anything the model narrates that
+a patch applied twice — when `--require-commit` is passed and
+`commits_on_top_of_base` is `0` (HEAD has not moved past `--base`), or when any
+changed file lost ZWNJ (U+200C, Persian half-space) characters versus `--base`
+(`scripts/zwnj_guard.py`, run automatically, no flag needed) — the cheap check
+for a worker silently mangling Persian half-spaces while editing a file (real
+incident: `fix/du-naming-and-interim-track`, ApplyForge, restored by hand).
+Because `WORKER-RULES.md` rule 3 forbids workers from committing, the commit
+belongs to the layer-2 dispatcher or the architect — a layer-2 dispatcher
+closing a WO whose guard was never run with `--require-commit` has not
+mechanically proven the commit happened; narrated confidence ("I committed it")
+is not the receipt. `--require-commit` is opt-in so existing `--verify` chains
+that omit it keep their legacy behavior. On success it prints a
+`===WO-GUARD-RECEIPT===` block of measured facts (branch, base, head, commit
+count, files changed, uncommitted paths, verify exit), preceded by a
+`===ZWNJ-GUARD-RECEIPT===` block of per-file ZWNJ counts. Stray untracked files
+left after a commit (e.g. `COMMIT_EDITMSG`) show up in `uncommitted_paths`.
+Treat the receipts as the numbers, and anything the model narrates that
 contradicts them as fabrication.
 
 ### Worker context discipline

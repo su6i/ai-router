@@ -12,14 +12,14 @@
 # Usage (put it FIRST in --verify, chained with &&):
 #
 #   scripts/wo_guard.sh --repo <abs-path> --branch <name> --base <sha> \
-#       [--once <file>:<regex>:<n>]... [--then <command>]
+#       [--once <file>:<regex>:<n>]... [--require-commit] [--then <command>]
 #
 # The receipt printed at the end is the only numeric claim the architect
 # accepts: it is measured here, not narrated by the model.
 
 set -uo pipefail
 
-REPO=""; BRANCH=""; BASE=""; THEN=""; ONCE=()
+REPO=""; BRANCH=""; BASE=""; THEN=""; ONCE=(); REQUIRE_COMMIT=0
 
 die() { printf '\n❌ WO-GUARD FAILED: %s\n' "$1" >&2; exit 1; }
 
@@ -29,6 +29,7 @@ while [ $# -gt 0 ]; do
     --branch) BRANCH="${2:?--branch needs a name}"; shift 2 ;;
     --base)   BASE="${2:?--base needs a sha}"; shift 2 ;;
     --once)   ONCE+=("${2:?--once needs file:regex:n}"); shift 2 ;;
+    --require-commit) REQUIRE_COMMIT=1; shift ;;
     --then)   shift; THEN="$*"; break ;;
     *) die "unknown argument: $1" ;;
   esac
@@ -101,6 +102,11 @@ fi
 FILES_CHANGED="$(git diff --name-only "$BASE"..HEAD | wc -l | tr -d ' ')"
 UNCOMMITTED="$(git status --porcelain | wc -l | tr -d ' ')"
 COMMITS="$(git rev-list --count "$BASE"..HEAD)"
+
+if [ "$REQUIRE_COMMIT" -eq 1 ] && [ "$COMMITS" -eq 0 ]; then
+  die "no commit on branch '$BRANCH' above base '$(git rev-parse --short "$BASE")': HEAD has not moved (commits_on_top_of_base=0).
+    WORKER-RULES rule 3 forbids workers from committing; layer 2 or the architect must commit before closing."
+fi
 
 emit_receipt() {
   printf '\n===WO-GUARD-RECEIPT===\n'
