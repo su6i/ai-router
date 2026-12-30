@@ -28,8 +28,9 @@ Contract (Claude Code hooks):
     must never block real work.
 
 Every decision is appended to $VAULT/_memory/logs/layer-guard.jsonl, including the
-raw payload keys. That log is how we confirm empirically which field Claude Code
-uses to mark a subagent call, so the marker list below can stop being a guess.
+raw payload keys and the delegation policy snapshot it acted on. That log is how
+we confirm empirically which field Claude Code uses to mark a subagent call, so
+the marker list below can stop being a guess.
 """
 import json
 import os
@@ -49,13 +50,23 @@ GUARDED_TOOLS = {
 # are carried here so the log can prove or drop them.
 SUBAGENT_MARKER_KEYS = ("subagent_type", "agent_type", "parent_session_id", "agent_id")
 
-REASON = (
+DEFAULT_POLICY = {
+    "enforce_layer2": True,
+    "layer2_model": "sonnet",
+    "allow_architect_as_reviewer_when_l1_exhausted": True,
+    "worker_ladder": [],
+    "never_auto": ["deepseek-*", "minimax*"],
+    "probe_timeout_s": 25,
+    "probe_cache_ttl_s": 300,
+}
+
+REASON_TEMPLATE = (
     "rule 085 §Three-Layer Delegation: a top-level premium session may not call "
-    "{tool} directly. The chain is architect -> Sonnet dispatcher/reviewer -> agy "
-    "($0) worker. You may drop the architect layer, never layer 2.\n\n"
+    "{tool} directly. The chain is architect -> {layer2_model} dispatcher/reviewer -> "
+    "L1 worker. You may drop the architect layer, never layer 2.\n\n"
     "Do this instead: write/point to the WO file, then spawn the dispatcher —\n"
-    "  Agent(subagent_type=\"general-purpose\", model=\"sonnet\",\n"
-    "        prompt=\"Dispatch WO <path> to agy via mcp__ai-router__delegate_worker, "
+    "  Agent(subagent_type=\"general-purpose\", model=\"{layer2_model}\",\n"
+    "        prompt=\"Dispatch WO <path> via mcp__ai-router__delegate_worker, "
     "review the result architect-style (tests from a neutral CWD, DoD checked live, "
     "executor claims distrusted), repair+amend on the branch, hand up only with "
     "green tests. Return branch+SHA+test output only — no diffs.\")\n\n"
@@ -64,6 +75,96 @@ REASON = (
     "lost; the deny stays.\n\n"
     "Layer 2 itself is exempt: the dispatcher runs with SU6I_LAYER2=1 set."
 )
+
+
+def _vault_root() -> Path:
+    env_dir = os.environ.get("AI_ROUTER_DATA_DIR")
+    if env_dir:
+        return Path(env_dir)
+    return Path.home() / ".local/share/agent-projects/ai-router"
+
+
+def _load_policy() -> dict:
+    policy_path = _vault_root() / "data" / "delegation_policy.json"
+    if not policy_path.exists():
+        return dict(DEFAULT_POLICY)
+    try:
+        data = json.loads(policy_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return dict(DEFAULT_POLICY)
+        merged = dict(DEFAULT_POLICY)
+        merged.update(data)
+        if not isinstance(merged["enforce_layer2"], bool):
+            merged["enforce_layer2"] = True
+        if not isinstance(merged["layer2_model"], str) or not merged["layer2_model"].strip():
+            merged["layer2_model"] = DEFAULT_POLICY["layer2_model"]
+        if not isinstance(merged["allow_architect_as_reviewer_when_l1_exhausted"], bool):
+            merged["allow_architect_as_reviewer_when_l1_exhausted"] = True
+        if not isinstance(merged["worker_ladder"], list):
+            merged["worker_ladder"] = []
+        if not isinstance(merged["probe_cache_ttl_s"], (int, float)) or merged["probe_cache_ttl_s"] < 0:
+            merged["probe_cache_ttl_s"] = DEFAULT_POLICY["probe_cache_ttl_s"]
+        return merged
+    except Exception:
+        return dict(DEFAULT_POLICY)
+
+
+def _policy_snapshot(policy: dict) -> dict:
+    return {
+        "enforce_layer2": policy.get("enforce_layer2"),
+        "layer2_model": policy.get("layer2_model"),
+        "allow_architect_as_reviewer_when_l1_exhausted": policy.get(
+            "allow_architect_as_reviewer_when_l1_exhausted"
+        ),
+        "probe_cache_ttl_s": policy.get("probe_cache_ttl_s"),
+    }
+
+
+def _check_l1_exhausted(policy: dict) -> tuple[bool, dict | None]:
+    free_rungs = [
+        r for r in policy.get("worker_ladder", [])
+        if isinstance(r, dict) and r.get("cost") == "free"
+    ]
+    if not free_rungs:
+        return False, None
+
+    cache_path = _vault_root() / "data" / "quota_probe.json"
+    if not cache_path.exists():
+        return False, None
+
+    try:
+        cache = json.loads(cache_path.read_text(encoding="utf-8"))
+        probed_at_str = cache.get("probed_at")
+        if not probed_at_str:
+            return False, None
+        probed_at = datetime.fromisoformat(probed_at_str)
+        if probed_at.tzinfo is None:
+            probed_at = probed_at.replace(tzinfo=timezone.utc)
+        age = (datetime.now(timezone.utc) - probed_at).total_seconds()
+        ttl = policy.get("probe_cache_ttl_s", 300)
+        if age > ttl:
+            return False, None
+
+        probe_map = {}
+        for item in cache.get("ladder", []):
+            if isinstance(item, dict):
+                probe_map[(item.get("channel"), item.get("model"))] = item
+
+        down_rungs = []
+        for rung in free_rungs:
+            key = (rung.get("channel"), rung.get("model"))
+            item = probe_map.get(key)
+            if not item or item.get("status") not in ("exhausted", "unreachable"):
+                return False, None
+            down_rungs.append({
+                "channel": item.get("channel"),
+                "model": item.get("model"),
+                "status": item.get("status"),
+                "resets_in": item.get("resets_in"),
+            })
+        return True, {"probed_at": probed_at_str, "down_rungs": down_rungs}
+    except Exception:
+        return False, None
 
 
 def _log(record: dict) -> None:
@@ -91,28 +192,62 @@ def main() -> None:
     if tool not in GUARDED_TOOLS:
         return
 
-    allowed = _is_layer2(payload)
-    _log(
-        {
-            "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "tool": tool,
-            "session_id": payload.get("session_id"),
-            "cwd": payload.get("cwd"),
-            "decision": "allow" if allowed else "deny",
-            "env_layer2": os.environ.get("SU6I_LAYER2") == "1",
-            "payload_keys": sorted(payload.keys()),
-        }
-    )
-    if allowed:
+    policy = _load_policy()
+    snapshot = _policy_snapshot(policy)
+    base_log = {
+        "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "tool": tool,
+        "session_id": payload.get("session_id"),
+        "cwd": payload.get("cwd"),
+        "env_layer2": os.environ.get("SU6I_LAYER2") == "1",
+        "payload_keys": sorted(payload.keys()),
+        "policy": snapshot,
+    }
+
+    if _is_layer2(payload):
+        _log({**base_log, "decision": "allow"})
         return
 
+    if not policy.get("enforce_layer2", True):
+        _log({**base_log, "decision": "allow", "reason": "enforce_layer2=false"})
+        return
+
+    if policy.get("allow_architect_as_reviewer_when_l1_exhausted", True):
+        all_down, evidence = _check_l1_exhausted(policy)
+        if all_down and evidence:
+            rungs_desc = ", ".join(
+                f"{r['channel']}/{r['model']}={r['status']}"
+                + (f" (resets {r['resets_in']})" if r.get("resets_in") else "")
+                for r in evidence["down_rungs"]
+            )
+            warning = (
+                f"D-252 PERMIT WITH WARNING: allowing top-level {tool} because "
+                f"all free L1 rungs are unavailable ({rungs_desc}; probed at "
+                f"{evidence['probed_at']})."
+            )
+            _log({**base_log, "decision": "allow_l1_exhausted", "evidence": evidence})
+            print(
+                json.dumps(
+                    {
+                        "hookSpecificOutput": {
+                            "hookEventName": "PreToolUse",
+                            "permissionDecision": "allow",
+                            "permissionDecisionReason": warning,
+                        }
+                    }
+                )
+            )
+            return
+
+    _log({**base_log, "decision": "deny"})
+    reason = REASON_TEMPLATE.format(tool=tool, layer2_model=policy["layer2_model"])
     print(
         json.dumps(
             {
                 "hookSpecificOutput": {
                     "hookEventName": "PreToolUse",
                     "permissionDecision": "deny",
-                    "permissionDecisionReason": REASON.format(tool=tool),
+                    "permissionDecisionReason": reason,
                 }
             }
         )

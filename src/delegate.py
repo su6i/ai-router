@@ -35,6 +35,8 @@ Claude is intentionally NOT reachable here — grunt work never falls back to th
 subscription. See STRATEGY.md (source of truth) for the routing policy.
 """  # noqa: EXE001
 import argparse
+from contextlib import contextmanager
+import copy
 import datetime as dt
 from datetime import datetime, timezone
 import fnmatch
@@ -456,6 +458,9 @@ _LEGACY_FAMILY_FALLBACKS: dict[str, tuple[tuple[str, str | None], ...]] = {
 # Static agy model IDs retained in MODELS for pricing/audit back-compat
 # even after being dropped from the live agy catalog.
 RETIRED_AGY_MODELS = {
+    "gemini-3.8-flash-high",
+    "gemini-3.8-flash-medium",
+    "gemini-3.8-flash-low",
     "gemini-3.7-flash-high",
     "gemini-3.7-flash-medium",
     "gemini-3.7-flash-low",
@@ -694,6 +699,510 @@ def router_default(kind: str) -> str:
         return fallback
 
 
+DEFAULT_DELEGATION_POLICY: dict = {
+    "enforce_layer2": True,
+    "layer2_model": "sonnet",
+    "allow_architect_as_reviewer_when_l1_exhausted": True,
+    "worker_ladder": [
+        {"channel": "agy", "model": "gemini-flash", "cost": "free"},
+        {"channel": "agy", "model": "claude-sonnet-4-6", "cost": "free"},
+        {"channel": "claude-cli", "model": "sonnet", "cost": "claude-subscription", "requires_env": "AI_ROUTER_ALLOW_CLAUDE_FALLBACK"},
+    ],
+    "never_auto": ["deepseek-*", "minimax*"],
+    "probe_timeout_s": 25,
+    "probe_cache_ttl_s": 300,
+}
+
+
+class QuotaExhaustedError(ValueError):
+    """Raised when a channel/model's quota is exhausted or timed out."""
+
+
+def load_delegation_policy() -> dict:
+    """Read or create <vault>/data/delegation_policy.json with schema validation."""
+    policy_path = _vault_root() / "data" / "delegation_policy.json"
+    if not policy_path.exists():
+        try:
+            policy_path.parent.mkdir(parents=True, exist_ok=True)
+            policy_path.write_text(json.dumps(DEFAULT_DELEGATION_POLICY, indent=2) + "\n")
+        except Exception as e:
+            logger.warning(f"⚠️  could not create default delegation policy at {policy_path}: {e}")
+        return copy.deepcopy(DEFAULT_DELEGATION_POLICY)
+
+    try:
+        data = json.loads(policy_path.read_text())
+        if not isinstance(data, dict):
+            raise ValueError("delegation_policy must be a JSON object")
+
+        required_keys = {
+            "enforce_layer2", "layer2_model", "allow_architect_as_reviewer_when_l1_exhausted",
+            "worker_ladder", "never_auto", "probe_timeout_s", "probe_cache_ttl_s",
+        }
+        if not required_keys.issubset(data.keys()):
+            missing = required_keys - set(data.keys())
+            raise ValueError(f"missing required keys: {missing}")
+
+        if not isinstance(data["enforce_layer2"], bool):
+            raise ValueError("enforce_layer2 must be a bool")
+        if not isinstance(data["layer2_model"], str) or not data["layer2_model"].strip():
+            raise ValueError("layer2_model must be a non-empty string")
+        if not isinstance(data["allow_architect_as_reviewer_when_l1_exhausted"], bool):
+            raise ValueError("allow_architect_as_reviewer_when_l1_exhausted must be a bool")
+        if not isinstance(data["worker_ladder"], list):
+            raise ValueError("worker_ladder must be a list")
+        for rung in data["worker_ladder"]:
+            if not isinstance(rung, dict) or "channel" not in rung or "model" not in rung or "cost" not in rung:
+                raise ValueError(f"invalid worker_ladder rung: {rung}")
+        if not isinstance(data["never_auto"], list):
+            raise ValueError("never_auto must be a list")
+        if not isinstance(data["probe_timeout_s"], (int, float)) or data["probe_timeout_s"] <= 0:
+            raise ValueError("probe_timeout_s must be a positive number")
+        if not isinstance(data["probe_cache_ttl_s"], (int, float)) or data["probe_cache_ttl_s"] < 0:
+            raise ValueError("probe_cache_ttl_s must be non-negative")
+
+        return data
+    except Exception as err:
+        logger.warning(f"⚠️  malformed delegation_policy.json at {policy_path} — falling back to in-memory defaults: {err}")
+        return copy.deepcopy(DEFAULT_DELEGATION_POLICY)
+
+
+def _parse_reset_duration(text: str) -> str | None:
+    if not text:
+        return None
+    m = re.search(r"resets\s+in\s+~?([0-9]+[a-zA-Z0-9_mshd]+)", text, re.I)
+    if m:
+        return m.group(1).strip()
+    return None
+
+
+def format_quota_exhausted(channel: str, model: str, resets_in: str | None = None) -> str:
+    dur = f"~{resets_in}" if (resets_in and not resets_in.startswith("~")) else (resets_in or "~unknown")
+    if channel == "agy":
+        suffix = " (shared agy pool — do not retry in a loop)"
+    else:
+        suffix = f" (shared {channel} pool — do not retry in a loop)"
+    return f"QUOTA_EXHAUSTED: {channel}/{model}, resets in {dur}{suffix}"
+
+
+def _record_channel_quota_exhausted(channel: str, model: str, resets_in: str | None = None) -> None:
+    probe_cache_path = _vault_root() / "data" / "quota_probe.json"
+    data = {}
+    if probe_cache_path.exists():
+        try:
+            data = json.loads(probe_cache_path.read_text())
+        except Exception:
+            data = {}
+    data["probed_at"] = datetime.now(timezone.utc).isoformat()
+    ladder = data.get("ladder") or []
+    updated = False
+    for rung in ladder:
+        if rung.get("channel") == channel and (rung.get("model") == model or not model):
+            rung["status"] = "exhausted"
+            dur = f"~{resets_in}" if (resets_in and not resets_in.startswith("~")) else (resets_in or "~unknown")
+            rung["detail"] = f"exhausted (observed during real dispatch, resets in {dur})"
+            rung["resets_in"] = resets_in
+            updated = True
+    if not updated:
+        dur = f"~{resets_in}" if (resets_in and not resets_in.startswith("~")) else (resets_in or "~unknown")
+        ladder.append({
+            "channel": channel,
+            "model": model,
+            "status": "exhausted",
+            "detail": f"exhausted (observed during real dispatch, resets in {dur})",
+            "resets_in": resets_in,
+        })
+    data["ladder"] = ladder
+    if "router_side_note" not in data:
+        data["router_side_note"] = "router-side accounting, not provider quota"
+    try:
+        probe_cache_path.parent.mkdir(parents=True, exist_ok=True)
+        probe_cache_path.write_text(json.dumps(data, indent=2) + "\n")
+    except Exception as e:
+        logger.warning(f"Could not update quota_probe.json: {e}")
+
+
+def _check_quota_before_dispatch(channel: str, model: str) -> None:
+    """Consult cached probe as a fast-path before real dispatch."""
+    policy = load_delegation_policy()
+    ttl = policy.get("probe_cache_ttl_s", 300)
+    probe_cache_path = _vault_root() / "data" / "quota_probe.json"
+    if not probe_cache_path.exists():
+        return
+    try:
+        data = json.loads(probe_cache_path.read_text())
+        probed_at_str = data.get("probed_at")
+        if not probed_at_str:
+            return
+        probed_at = datetime.fromisoformat(probed_at_str)
+        if probed_at.tzinfo is None:
+            probed_at = probed_at.replace(tzinfo=timezone.utc)
+        age = (datetime.now(timezone.utc) - probed_at).total_seconds()
+        if age > ttl:
+            return
+        for rung in data.get("ladder", []):
+            if rung.get("channel") == channel and (rung.get("model") == model or not model):
+                if rung.get("status") == "exhausted":
+                    resets_in = rung.get("resets_in")
+                    raise QuotaExhaustedError(format_quota_exhausted(channel, model, resets_in))
+    except QuotaExhaustedError:
+        raise
+    except Exception as e:
+        logger.warning(f"Error reading quota cache in _check_quota_before_dispatch: {e}")
+
+
+def _probe_channel(channel: str, model: str, timeout_s: float) -> dict:
+    """Run one-word probe for a channel/model via subprocess.run."""
+    if channel == "agy":
+        bin_path = _cli_bin("agy")
+        if not bin_path:
+            return {
+                "channel": channel,
+                "model": model,
+                "status": "unknown",
+                "detail": "missing binary",
+                "resets_in": None,
+            }
+        cmd = [
+            bin_path,
+            "--model", model,
+            "--prompt", "Reply with exactly the word ok and nothing else.",
+            "--dangerously-skip-permissions",
+        ]
+    elif channel == "claude-cli":
+        bin_path = _cli_bin("claude")
+        if not bin_path:
+            return {
+                "channel": channel,
+                "model": model,
+                "status": "unknown",
+                "detail": "missing binary",
+                "resets_in": None,
+            }
+        cmd = [
+            bin_path,
+            "-p", "Reply with exactly the word ok and nothing else.",
+            "--model", model,
+        ]
+    else:
+        bin_path = _cli_bin(channel)
+        if not bin_path:
+            return {
+                "channel": channel,
+                "model": model,
+                "status": "unknown",
+                "detail": f"unknown channel or missing binary: {channel}",
+                "resets_in": None,
+            }
+        cmd = [bin_path, "--model", model, "-p", "Reply with exactly the word ok and nothing else."]
+
+    try:
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
+        combined = f"{res.stdout}\n{res.stderr}".strip()
+        resets_in = _parse_reset_duration(combined)
+
+        if res.returncode == 0 and "ok" in combined.lower():
+            return {
+                "channel": channel,
+                "model": model,
+                "status": "ok",
+                "detail": "ok",
+                "resets_in": None,
+            }
+
+        quota_indicators = ["quota", "exhausted", "rate limit", "429", "resource_exhausted"]
+        if any(ind in combined.lower() for ind in quota_indicators) or resets_in:
+            return {
+                "channel": channel,
+                "model": model,
+                "status": "exhausted",
+                "detail": f"exhausted{f' (resets in {resets_in})' if resets_in else ''}",
+                "resets_in": resets_in,
+            }
+
+        return {
+            "channel": channel,
+            "model": model,
+            "status": "unreachable",
+            "detail": combined[:200] or f"error (exit code {res.returncode})",
+            "resets_in": None,
+        }
+
+    except subprocess.TimeoutExpired:
+        return {
+            "channel": channel,
+            "model": model,
+            "status": "exhausted",
+            "detail": "exhausted (inferred from probe timeout — flash does not report quota)",
+            "resets_in": None,
+        }
+    except FileNotFoundError:
+        return {
+            "channel": channel,
+            "model": model,
+            "status": "unknown",
+            "detail": "missing binary",
+            "resets_in": None,
+        }
+    except Exception as e:
+        return {
+            "channel": channel,
+            "model": model,
+            "status": "unknown",
+            "detail": str(e),
+            "resets_in": None,
+        }
+
+
+def _compute_router_side_headroom(now_dt: datetime | None = None) -> dict:
+    if now_dt is None:
+        now_dt = datetime.now(timezone.utc)
+    today = now_dt.date()
+
+    budgets_file = _vault_root() / "data" / "budgets.json"
+    budgets = {}
+    if budgets_file.exists():
+        try:
+            budgets = json.loads(budgets_file.read_text())
+        except Exception as e:
+            logger.warning(f"Could not read budgets.json: {e}")
+
+    daily_token_caps = budgets.get("daily_token_budget", {})
+
+    audit_file = _vault_root() / "data" / "audit.log"
+    daily_tokens_count: dict[str, int] = {}
+    if audit_file.exists():
+        try:
+            with audit_file.open("r") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        rec = json.loads(line)
+                    except Exception:
+                        continue
+                    ts_local = _ts_local(rec.get("ts", ""), now_dt.tzinfo)
+                    channel = rec.get("channel") or rec.get("quota_channel")
+                    if ts_local is not None and ts_local.date() == today and channel and not rec.get("cached"):
+                        c_in, c_out, c_cache = rec.get("in") or 0, rec.get("out") or 0, rec.get("cache") or 0
+                        if channel.startswith("google-ai-pro"):
+                            non_cached_in = c_in
+                        else:
+                            non_cached_in = max(0, c_in - c_cache)
+                        run_tokens = non_cached_in + c_out
+                        daily_tokens_count[channel] = daily_tokens_count.get(channel, 0) + run_tokens
+        except Exception as e:
+            logger.warning(f"Could not parse audit.log: {e}")
+
+    headroom_data = {}
+    channels = set(daily_token_caps.keys()) | set(daily_tokens_count.keys())
+    for ch in sorted(channels):
+        cap = daily_token_caps.get(ch)
+        spent = daily_tokens_count.get(ch, 0)
+        rem = (cap - spent) if cap is not None else None
+        headroom_data[ch] = {
+            "budget": cap,
+            "spent": spent,
+            "headroom": rem,
+        }
+    return headroom_data
+
+
+def show_quota(fresh: bool = False, as_json: bool = False) -> None:
+    policy = load_delegation_policy()
+    cache_ttl = policy.get("probe_cache_ttl_s", 300)
+    probe_timeout = policy.get("probe_timeout_s", 25)
+    worker_ladder = policy.get("worker_ladder", [])
+    cache_path = _vault_root() / "data" / "quota_probe.json"
+
+    result = None
+    if not fresh and cache_path.exists():
+        try:
+            data = json.loads(cache_path.read_text())
+            probed_at_str = data.get("probed_at")
+            if probed_at_str:
+                probed_at = datetime.fromisoformat(probed_at_str)
+                if probed_at.tzinfo is None:
+                    probed_at = probed_at.replace(tzinfo=timezone.utc)
+                age = (datetime.now(timezone.utc) - probed_at).total_seconds()
+                if age < cache_ttl and "ladder" in data:
+                    result = data
+        except Exception as e:
+            logger.warning(f"Could not read quota probe cache: {e}")
+
+    if result is None:
+        ladder_results = []
+        for rung in worker_ladder:
+            ch = rung.get("channel", "")
+            mod = rung.get("model", "")
+            # The ladder names a router alias (e.g. "gemini-flash"); the agy CLI only
+            # recognizes the fully-qualified served model id, so resolve before probing
+            # or every agy rung falsely reports "unreachable: model not recognized".
+            probe_model = mod
+            if ch == "agy":
+                try:
+                    probe_model = resolve_model(mod)
+                except Exception:
+                    probe_model = mod
+            probe_res = _probe_channel(ch, probe_model, probe_timeout)
+            probe_res["model"] = mod  # report back the policy's own alias, not the resolved id
+            ladder_results.append(probe_res)
+
+        headroom = _compute_router_side_headroom()
+        result = {
+            "probed_at": datetime.now(timezone.utc).isoformat(),
+            "ladder": ladder_results,
+            "router_side_headroom": headroom,
+            "router_side_note": "router-side accounting, not provider quota",
+        }
+        try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            cache_path.write_text(json.dumps(result, indent=2) + "\n")
+        except Exception as e:
+            logger.warning(f"Could not write quota probe cache: {e}")
+
+    if as_json:
+        print(json.dumps(result, indent=2))
+    else:
+        print("Quota probe results:")
+        for item in result.get("ladder", []):
+            ch = item.get("channel")
+            mod = item.get("model")
+            status = item.get("status")
+            detail = item.get("detail", "")
+            resets_in = item.get("resets_in")
+            extra = f" (resets in {resets_in})" if resets_in else ""
+            if detail and detail != status:
+                print(f"  [{ch}/{mod}] {status}: {detail}{extra}")
+            else:
+                print(f"  [{ch}/{mod}] {status}{extra}")
+
+        print("\n--- Router-side headroom (router-side accounting, not provider quota) ---")
+        headroom = result.get("router_side_headroom", {})
+        if not headroom:
+            print("  (no channel budgets configured)")
+        else:
+            for ch, stats in headroom.items():
+                budget = stats.get("budget")
+                spent = stats.get("spent", 0)
+                rem = stats.get("headroom")
+                b_str = f"{budget:,}" if budget is not None else "(uncapped)"
+                r_str = f"{rem:,}" if rem is not None else "(uncapped)"
+                print(f"  {ch}: {spent:,} spent / {b_str} budget ({r_str} headroom)")
+
+    any_ok = any(item.get("status") == "ok" for item in result.get("ladder", []))
+    sys.exit(0 if any_ok else 3)
+
+
+def _is_pid_running(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except Exception:
+        return False
+
+
+def _check_lock_stale(lock_path: Path) -> tuple[bool, str]:
+    if not lock_path.exists():
+        return False, ""
+    try:
+        data = json.loads(lock_path.read_text())
+        if not isinstance(data, dict):
+            return True, "corrupt JSON"
+        pid = data.get("pid")
+        if pid is not None and not _is_pid_running(pid):
+            return True, f"PID {pid} is no longer running"
+        acquired_at_str = data.get("acquired_at")
+        if acquired_at_str:
+            try:
+                acq_dt = datetime.fromisoformat(acquired_at_str)
+                if acq_dt.tzinfo is None:
+                    acq_dt = acq_dt.replace(tzinfo=timezone.utc)
+                age = (datetime.now(timezone.utc) - acq_dt).total_seconds()
+                if age > 600:
+                    return True, f"lock age {age:.1f}s > 600s"
+            except Exception as e:
+                return True, f"invalid acquired_at: {e}"
+        return False, ""
+    except Exception as e:
+        return True, f"unreadable lock file: {e}"
+
+
+@contextmanager
+def dispatch_lock(channel: str, cost: str = "free", timeout_s: float = 5.0, poll_interval: float = 0.2):
+    if cost != "free":
+        yield
+        return
+
+    lock_path = _vault_root() / "data" / "dispatch.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+
+    t0 = time.time()
+    acquired = False
+
+    while True:
+        if lock_path.exists():
+            stale, reason = _check_lock_stale(lock_path)
+            if stale:
+                logger.warning(f"⚠️  Breaking stale dispatch lock at {lock_path}: {reason}")
+                try:
+                    lock_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
+
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+            payload = {
+                "pid": os.getpid(),
+                "acquired_at": datetime.now(timezone.utc).isoformat(),
+            }
+            with os.fdopen(fd, "w") as f:
+                json.dump(payload, f)
+            acquired = True
+            break
+        except FileExistsError:
+            pass
+        except Exception as e:
+            logger.warning(f"Error creating dispatch lock: {e}")
+
+        if time.time() - t0 >= timeout_s:
+            break
+        time.sleep(poll_interval)
+
+    if not acquired:
+        current_pid = "unknown"
+        try:
+            current_pid = json.loads(lock_path.read_text()).get("pid", "unknown")
+        except Exception:
+            pass
+        raise RuntimeError(f"DISPATCH_LOCKED: channel '{channel}' locked by PID {current_pid}; retry later")
+
+    try:
+        yield
+    finally:
+        try:
+            if lock_path.exists():
+                try:
+                    data = json.loads(lock_path.read_text())
+                    if data.get("pid") == os.getpid():
+                        lock_path.unlink(missing_ok=True)
+                except Exception:
+                    lock_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
 MODEL_PRICES_SEED = {
     "gemini-3.8-flash": {
         "in": 0.75, "out": 3.75, "cached_in": 0.075,
@@ -818,6 +1327,14 @@ def _warn_if_deepseek_peak(model: str) -> None:
         print(f"⚠️ DeepSeek peak window — off-peak price is {DEEPSEEK_OFF_PEAK_MULTIPLIER}× cheaper", file=sys.stderr)
         _DEEPSEEK_PEAK_WARNED = True
 
+KNOWN_LITERAL_PAID_IDS = {
+    "minimax", "minimax-m3",
+    "flash", "deepseek-flash", "deepseek-v4-flash", "deepseek-v4.1-flash", "deepseek",
+    "pro", "deepseek-v4-pro",
+    "grok", "grok-4.3",
+    "grok-4.5", "grok45", "grok4.5",
+}
+
 def resolve_model(name: str) -> str:
     key = name.strip().lower()
     if key in REMOVED_MODELS:
@@ -842,6 +1359,14 @@ def resolve_model(name: str) -> str:
             return register_agy_model(key)
         known = sorted(set(MODELS.keys()) | set(ALIASES.keys()) | set(FAMILY_ALIASES.keys()))
         raise ValueError(f"unknown model '{name}'. Known: {', '.join(known)}")
+
+    # Refuse bare alias to paid model
+    if resolved in MODELS:
+        spec = MODELS[resolved]
+        if spec.get("cin", 0) > 0 or spec.get("cout", 0) > 0:
+            if key not in KNOWN_LITERAL_PAID_IDS:
+                raise ValueError(f"PAID_MODEL_REFUSED: alias '{name.strip()}' resolves to paid '{resolved}'; pass the id explicitly")
+
     _warn_if_deepseek_peak(resolved)
     return resolved
 
@@ -2484,7 +3009,9 @@ def _worker_delegate_inner(task: str, model: str, files_arg: str, allow_write_ar
                      allow_full_rewrite: bool = False, session_key: str | None = None,
                      resume: bool = True, self_fix: bool = True,
                      no_verify_reason: str | None = None,
-                     max_tokens_per_run: int | None = None) -> str:
+                     max_tokens_per_run: int | None = None,
+                     channel: str | None = None, ladder_rung: int | None = None,
+                     fallback_reason: str | None = None) -> str:
     """Worker mode per DELEGATE-TOOL-DESIGN.md SPEC v1. Only the returned summary
     (≤25 lines) is meant to reach Claude's context — golden rule."""
     spec = MODELS[model]
@@ -2613,9 +3140,30 @@ def _worker_delegate_inner(task: str, model: str, files_arg: str, allow_write_ar
     echoed_model = spec["api"]
     hit_rates = []
 
+    cur_channel = channel or ("agy" if spec.get("provider") == "agy_cli" else get_model_channel(model))
+    cur_cost = "free" if (spec.get("provider") == "agy_cli" or (spec.get("cin", 0) == 0 and spec.get("cout", 0) == 0)) else "paid"
+
     def call_once():
         nonlocal total_cost, total_pin, total_pout, total_cache, echoed_model
-        answer, echoed, _rid, pin, pout, cache, _cache_miss = caller(spec, key, history, WORKER_PROTOCOL_SYSTEM)
+        _check_quota_before_dispatch(cur_channel, model)
+        with dispatch_lock(cur_channel, cost=cur_cost):
+            try:
+                answer, echoed, _rid, pin, pout, cache, _cache_miss = caller(spec, key, history, WORKER_PROTOCOL_SYSTEM)
+            except ProviderError as e:
+                # Only translate into the ladder's QUOTA_EXHAUSTED protocol when this
+                # dispatch actually came from a recognized worker_ladder rung (ladder_rung
+                # is not None). A model that isn't on the configured $0 ladder keeps the
+                # pre-existing owner-decree-2026-07-27 "no automatic paid fallback"
+                # behavior unchanged, even when its error text happens to mention quota.
+                if ladder_rung is not None:
+                    if "timeout" in str(e).lower():
+                        _record_channel_quota_exhausted(cur_channel, model, resets_in=None)
+                        raise QuotaExhaustedError(format_quota_exhausted(cur_channel, model, None)) from e
+                    resets_in = _parse_reset_duration(str(e))
+                    if resets_in or any(k in str(e).lower() for k in ("quota", "exhausted", "rate limit", "429")):
+                        _record_channel_quota_exhausted(cur_channel, model, resets_in=resets_in)
+                        raise QuotaExhaustedError(format_quota_exhausted(cur_channel, model, resets_in)) from e
+                raise
 
         total_cost += compute_token_cost(spec, pin, pout, cache)
         total_pin += pin
@@ -2743,7 +3291,8 @@ def _worker_delegate_inner(task: str, model: str, files_arg: str, allow_write_ar
                         agy_duration_s=agy_duration_s, pin=total_pin, pout=total_pout, cache=total_cache,
                         latency_s=_worker_latency_s, cost_usd_equiv=_worker_eq_cost,
                         cost_equiv_basis=_worker_eq_basis, no_verify_reason=no_verify_reason,
-                        workdir=str(project_root.resolve()))
+                        workdir=str(project_root.resolve()),
+                        channel=cur_channel, ladder_rung=ladder_rung, fallback_reason=fallback_reason)
 
     _run_total_tokens = total_pin + total_pout + total_cache
     _token_alarm = None
@@ -2768,8 +3317,10 @@ def _write_worker_audit(model, echoed, project, commit, written, rejected,
                         cost_unknown=False, self_fix_rounds=0, self_fix_outcome="skipped",
                         agy_conversation_id=None, agy_num_turns=None, agy_duration_s=None,
                         pin=0, pout=0, cache=0, latency_s=None, cost_usd_equiv=None,
-                        cost_equiv_basis=None, no_verify_reason=None, workdir=None):
-    AUDIT.parent.mkdir(parents=True, exist_ok=True)
+                        cost_equiv_basis=None, no_verify_reason=None, workdir=None,
+                        channel=None, ladder_rung=None, fallback_reason=None):
+    audit_file = AUDIT
+    audit_file.parent.mkdir(parents=True, exist_ok=True)
     rec = {
         "ts": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
         "model_asked": model, "model_echoed": echoed,
@@ -2800,6 +3351,9 @@ def _write_worker_audit(model, echoed, project, commit, written, rejected,
     q_channel = MODELS.get(model, {}).get("quota_channel") if model in MODELS else None
     if q_channel:
         rec["quota_channel"] = q_channel
+    rec["channel"] = channel or q_channel or get_model_channel(model)
+    rec["ladder_rung"] = ladder_rung
+    rec["fallback_reason"] = fallback_reason
 
     if via is not None:
         rec["via"] = via
@@ -2820,8 +3374,41 @@ def _write_worker_audit(model, echoed, project, commit, written, rejected,
         rec["cost_usd_equiv"] = cost_usd_equiv
     if cost_equiv_basis is not None:
         rec["cost_equiv_basis"] = cost_equiv_basis
-    with AUDIT.open("a") as fh:
+    with audit_file.open("a") as fh:
         fh.write(json.dumps(rec) + "\n")
+
+
+def _env_gate_allows(req_env: str | None) -> bool:
+    """Gate a ladder rung behind an env var.
+
+    When unset: default ON for interactive runs (TTY, not CI/unattended),
+    OFF when unattended so overnight/background jobs never drain premium quota.
+    """
+    if not req_env:
+        return True
+    val = os.environ.get(req_env)
+    if val is not None:
+        return val.strip().lower() not in ("", "0", "false", "no", "off")
+    if os.environ.get("CI") or os.environ.get("AI_ROUTER_UNATTENDED"):
+        return False
+    try:
+        return bool(sys.stdin.isatty())
+    except Exception:
+        return False
+
+
+def _emit_ladder_hop(prev_channel: str, prev_model: str, prev_resets: str | None,
+                     cur_channel: str, cur_model: str, cur_cost: str | None,
+                     exhausted: bool = True) -> None:
+    if exhausted:
+        r_part = f"resets ~{prev_resets}" if (prev_resets and not prev_resets.startswith("~")) else (
+            f"resets {prev_resets}" if prev_resets else "resets unknown"
+        )
+        msg = f"⚠️  {prev_channel}/{prev_model} exhausted ({r_part}) → falling back to {cur_channel}/{cur_model}"
+    else:
+        quota_note = " (CONSUMES CLAUDE QUOTA)" if cur_cost == "claude-subscription" else ""
+        msg = f"⚠️  {prev_channel}/{prev_model} unavailable → falling back to {cur_channel} {cur_model}{quota_note}"
+    print(msg, file=sys.stderr)
 
 
 def worker_delegate(task: str, model: str, files_arg: str, allow_write_arg: str,
@@ -2838,26 +3425,96 @@ def worker_delegate(task: str, model: str, files_arg: str, allow_write_arg: str,
     # the catalog was opened (it is now an ALIAS for gemini-3.1-pro-high), and
     # callers that bypass the CLI — the MCP server above all — hand us the raw
     # alias. resolve_model() is idempotent, so a canonical name passes through.
-    model = resolve_model(model)
-    ch = get_model_channel(model)
+    resolved_requested = resolve_model(model)
+    ch = get_model_channel(resolved_requested)
     if not is_channel_enabled(ch):
         msg = f"channel {ch} disabled in channels.json"
         print(msg)
         logger.warning(msg)
         raise ValueError(f"All candidates disabled (last tried: {ch})")
 
-    try:
-        return _worker_delegate_inner(task, model, files_arg, allow_write_arg, verify_cmd, retries, project_root, via, estimate, allow_full_rewrite, session_key, resume, self_fix, no_verify_reason=no_verify_reason, max_tokens_per_run=max_tokens_per_run)
-    except ProviderError as e:
-        # Owner decree 2026-07-27: silent escalation from a $0 channel to a
-        # PAID one is exactly the "silent overspend" this project bans. No
-        # automatic fallback of any kind — the caller must explicitly accept
-        # the spend by re-running with a named paid model.
-        raise ValueError(
-            f"{model} unavailable ({e}). No automatic paid fallback (owner "
-            f"decree 2026-07-27). Re-run explicitly with model='flash'|'pro'"
-            f"|'minimax' if you accept the spend."
-        ) from e
+    policy = load_delegation_policy()
+    ladder = policy.get("worker_ladder", [])
+    never_auto = policy.get("never_auto", [])
+
+    matched_idx = None
+    for idx, rung in enumerate(ladder):
+        try:
+            if resolve_model(rung.get("model", "")) == resolved_requested:
+                matched_idx = idx
+                break
+        except Exception:
+            if rung.get("model") == model:
+                matched_idx = idx
+                break
+
+    if matched_idx is not None:
+        candidate_rungs = list(range(matched_idx, len(ladder)))
+    else:
+        candidate_rungs = [None]
+
+    last_exc = None
+    fallback_reason = None
+    pending_hop: tuple[str, str, str | None, bool] | None = None
+    for rung_idx in candidate_rungs:
+        if rung_idx is None:
+            cur_model = resolved_requested
+            cur_channel = ch
+            cur_cost = None
+        else:
+            cur_rung = ladder[rung_idx]
+            cur_model = resolve_model(cur_rung["model"])
+            cur_channel = cur_rung["channel"]
+            cur_cost = cur_rung.get("cost")
+            if any(fnmatch.fnmatch(cur_rung.get("model", ""), pat) for pat in never_auto):
+                continue
+            if not _env_gate_allows(cur_rung.get("requires_env")):
+                continue
+
+        if pending_hop is not None:
+            p_ch, p_mod, p_resets, p_exh = pending_hop
+            _emit_ladder_hop(p_ch, p_mod, p_resets, cur_channel, cur_model, cur_cost, exhausted=p_exh)
+            pending_hop = None
+
+        try:
+            return _worker_delegate_inner(
+                task, cur_model, files_arg, allow_write_arg, verify_cmd, retries,
+                project_root, via, estimate, allow_full_rewrite, session_key, resume, self_fix,
+                no_verify_reason=no_verify_reason, max_tokens_per_run=max_tokens_per_run,
+                channel=cur_channel, ladder_rung=rung_idx, fallback_reason=fallback_reason
+            )
+        except QuotaExhaustedError as e:
+            last_exc = e
+            fallback_reason = f"quota_exhausted: {cur_channel}/{cur_model}"
+            pending_hop = (cur_channel, cur_model, _parse_reset_duration(str(e)), True)
+            continue
+        except ProviderError as e:
+            # Same scoping as call_once(): a model that isn't on a recognized
+            # worker_ladder rung (rung_idx is None) keeps the pre-existing
+            # owner-decree-2026-07-27 "no automatic paid fallback" behavior,
+            # unchanged even for a quota-shaped error.
+            if rung_idx is not None:
+                if "timeout" in str(e).lower():
+                    _record_channel_quota_exhausted(cur_channel, cur_model, resets_in=None)
+                    last_exc = QuotaExhaustedError(format_quota_exhausted(cur_channel, cur_model, None))
+                    fallback_reason = f"quota_exhausted: {cur_channel}/{cur_model}"
+                    pending_hop = (cur_channel, cur_model, None, True)
+                    continue
+                resets_in = _parse_reset_duration(str(e))
+                if resets_in or any(k in str(e).lower() for k in ("quota", "exhausted", "rate limit", "429")):
+                    _record_channel_quota_exhausted(cur_channel, cur_model, resets_in=resets_in)
+                    last_exc = QuotaExhaustedError(format_quota_exhausted(cur_channel, cur_model, resets_in))
+                    fallback_reason = f"quota_exhausted: {cur_channel}/{cur_model}"
+                    pending_hop = (cur_channel, cur_model, resets_in, True)
+                    continue
+            raise ValueError(
+                f"{cur_model} unavailable ({e}). No automatic paid fallback (owner "
+                f"decree 2026-07-27). Re-run explicitly with model='flash'|'pro'"
+                f"|'minimax' if you accept the spend."
+            ) from e
+
+    if last_exc:
+        raise last_exc
 
 def _delegate_inner(prompt: str, model: str, session: str = "", system: str = "",
              use_cache: bool = True, max_output_tokens: int = 8192,
@@ -2890,6 +3547,9 @@ def _delegate_inner(prompt: str, model: str, session: str = "", system: str = ""
         check_budget(project, session, print_estimate=True, model_spec=spec)
 
     check_budget(project, session, model_spec=spec)
+
+    if spec["provider"] == "agy_cli":
+        _check_quota_before_dispatch("agy", model)
 
     # Exact-hash cache: only for stateless one-shots (a --session call is a
     # multi-turn conversation, never safe to serve from a single cached turn).
@@ -3798,6 +4458,16 @@ def main():
     ap.add_argument("--task", default="", help="--score: the T-id this verdict belongs to")
     ap.add_argument("--scorecard", action="store_true",
                     help="per-model comparison over the ledger (outcome, tokens, latency, real $, equiv $, quality)")
+    # T-1000: quota preflight — probe every worker_ladder channel before spending.
+    ap.add_argument("--quota", action="store_true",
+                    help="probe each delegation_policy.json worker_ladder channel's "
+                         "quota (ok/exhausted/unreachable/unknown) plus router-side "
+                         "headroom; exit 0 if any rung is ok, 3 if all are unusable")
+    ap.add_argument("--json", action="store_true",
+                    help="--quota: print one machine-readable JSON object instead of "
+                         "human-readable lines")
+    ap.add_argument("--fresh", action="store_true",
+                    help="--quota: bypass the quota_probe.json cache and re-probe now")
     a = ap.parse_args()
 
     handler = logging.StreamHandler(sys.stderr)
@@ -3889,6 +4559,9 @@ def main():
         import scorecard
         since = dt.datetime.now().astimezone().isoformat()[:10] if a.today else a.since
         print(scorecard.show_scorecard(AUDIT, since=since))
+        return
+    if a.quota:
+        show_quota(fresh=a.fresh, as_json=a.json)
         return
     if a.cache_prune:
         before, after = cache_prune()

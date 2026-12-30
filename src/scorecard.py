@@ -70,6 +70,8 @@ def show_scorecard(audit_path, since: str | None = None) -> str:
     model_stats = {}
     reviews_by_model = {}
     unsigned_count = 0
+    ladder_tracked_runs = 0
+    ladder_fallback_runs = 0
 
     with path.open("r", encoding="utf-8") as f:
         for line in f:
@@ -131,6 +133,13 @@ def show_scorecard(audit_path, since: str | None = None) -> str:
                 "cost_usd_equiv_sum": 0.0,
             })
             stats["runs"] += 1
+
+            rung = rec.get("ladder_rung")
+            fb_reason = rec.get("fallback_reason")
+            if rung is not None or fb_reason is not None:
+                ladder_tracked_runs += 1
+                if (isinstance(rung, int) and not isinstance(rung, bool) and rung > 0) or bool(fb_reason):
+                    ladder_fallback_runs += 1
 
             v_status = rec.get("verify_status")
             if isinstance(v_status, str):
@@ -273,5 +282,10 @@ def show_scorecard(audit_path, since: str | None = None) -> str:
 
     if unsigned_count > 0:
         table_lines.append(f"{unsigned_count} unsigned verdict(s) excluded")
+    if ladder_tracked_runs > 0:
+        pct = ladder_fallback_runs / ladder_tracked_runs * 100
+        table_lines.append(
+            f"Ladder fallbacks (off primary $0 rung): {ladder_fallback_runs}/{ladder_tracked_runs} ({pct:.1f}%)"
+        )
 
     return "\n".join(table_lines)

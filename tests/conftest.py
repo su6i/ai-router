@@ -245,3 +245,12 @@ def stub_cli_bins(cli_stubs_dir, monkeypatch, request):
         return
     for name in _CLI_STUB_NAMES:
         monkeypatch.setenv(f"AI_ROUTER_{name.upper()}_BIN", str(cli_stubs_dir / name))
+
+
+@pytest.fixture(autouse=True)
+def isolate_delegate_models(monkeypatch):
+    """Prevent dynamic register_agy_model() calls from leaking across tests."""
+    import sys
+    delegate = sys.modules.get("delegate")
+    if delegate is not None and hasattr(delegate, "MODELS"):
+        monkeypatch.setattr(delegate, "MODELS", delegate.MODELS.copy())

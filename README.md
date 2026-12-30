@@ -1007,15 +1007,40 @@ defaults to writing code itself. Two layers push it toward the worker:
   deliberate second attempt acts as an escape hatch.
 - **`hooks/code_lookup_gate.py`** — a PreToolUse hook (matcher `Read`) that denies the first Read of a file over 8KB (env `AI_ROUTER_CODE_LOOKUP_GATE_MAX_BYTES`) unless `mcp__ai-router__code_lookup` was called in the last N tool calls this session (env `AI_ROUTER_CODE_LOOKUP_GATE_RECENT_N`, default 10), pointing the agent at `code_lookup` instead of a raw exploratory read. The suggested call's `repo=` argument is derived from the target file's nearest git root (registered globally, this hook fires in every repo, so a hardcoded repo would send the wrong-repo index); omitted when no git root is found. Only the transcript's last `AI_ROUTER_CODE_LOOKUP_GATE_TRANSCRIPT_TAIL_BYTES` bytes (default 1MB) are scanned, seeking from the end, so a multi-MB transcript never adds latency to a routine Read — "recently written"/"recently looked up" both mean "within that tail". Exempts files the agent recently wrote/edited. A second attempt on the same path passes. Fail-open: any hook error, an unreadable transcript, or a transcript tail that fails to parse at all, allows the read.
 - **`hooks/layer_guard.py`** — a PreToolUse hook (matcher
-  `mcp__ai-router__delegate_worker|mcp__ai-router__delegate_agent`) that denies
-  the delegation tools to a top-level premium session. Implementation is
-  dispatched and reviewed by an intermediate agent, so the worker's output never
-  enters the expensive session's context and a neutral reviewer sees the diff
-  before the architect does. Unlike the two nudges above there is **no
-  second-attempt escape hatch** — the layer boundary is a topology invariant, not
-  a per-call judgement. The intermediate layer passes with `SU6I_LAYER2=1` in its
-  environment. Every decision is appended to `layer-guard.jsonl` in the vault log
-  directory. Fail-open: any hook error allows the call.
+  `mcp__ai-router__delegate_worker|mcp__ai-router__delegate_agent`) that reads
+  `<vault>/data/delegation_policy.json` (defaulting to enforcing layer 2) and
+  denies the delegation tools to a top-level premium session while `enforce_layer2`
+  is true. The intermediate layer (`layer2_model` from policy) passes with
+  `SU6I_LAYER2=1` in its environment. Per owner decision D-252, when
+  `allow_architect_as_reviewer_when_l1_exhausted` is true and the cached quota
+  preflight (`<vault>/data/quota_probe.json`) shows every `cost: "free"` ladder
+  rung is `exhausted`/`unreachable`, the hook allows the top-level session with
+  a warning naming the down rungs and probe timestamp. Every decision is appended
+  to `layer-guard.jsonl` in the vault log directory along with the policy
+  snapshot it acted on. Fail-open: any hook error allows the call.
+
+### Quota preflight & delegation policy (T-1000)
+
+Check live provider quota before dispatching (because `agy` exposes no quota
+subcommand and `gemini-flash` hangs on exhaustion instead of erroring):
+
+```bash
+uv run --directory /Users/su6i/@-github/ai-router python src/delegate.py --quota
+uv run --directory /Users/su6i/@-github/ai-router python src/delegate.py --quota --json
+uv run --directory /Users/su6i/@-github/ai-router python src/delegate.py --quota --fresh
+```
+
+Each rung in `<vault>/data/delegation_policy.json` (`worker_ladder`; see
+[`docs/delegation-policy.example.json`](docs/delegation-policy.example.json)) is
+probed with a short one-word call (`probe_timeout_s`, default 25 s) and cached in
+`<vault>/data/quota_probe.json` (`probe_cache_ttl_s`, default 300 s). A probe
+timeout is reported as `exhausted`, not `unreachable`. Router-side budget
+headroom is printed separately and labelled *router-side accounting, not provider
+quota*. Exit code is `0` when at least one rung is `ok`, `3` when all are
+unusable. Dispatches to shared `cost: "free"` channels are serialized via
+`<vault>/data/dispatch.lock`, and a real `QUOTA_EXHAUSTED` invalidates the cache
+immediately. Paid-model aliases are refused by `resolve_model()` unless the
+canonical paid ID is passed explicitly.
 
 ## Models
 

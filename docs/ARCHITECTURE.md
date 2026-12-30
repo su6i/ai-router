@@ -244,6 +244,32 @@ Escalation ladder for a coding task:
 `agy (default) → deepseek-flash → deepseek-pro → sonnet-5 → opus-4.8 (me) → fable-5`.
 Each step only if the previous output fails review.
 
+### Config-driven delegation policy & quota preflight (T-1000 / D-252)
+
+The worker ladder and layer-2 guard rules live in
+`<vault>/data/delegation_policy.json` (example:
+`docs/delegation-policy.example.json`), not hardcoded in source or hooks:
+
+- `enforce_layer2` / `layer2_model`: controls `hooks/layer_guard.py` and names
+  the layer-2 dispatcher/reviewer model (changing it is a one-line config edit).
+- `allow_architect_as_reviewer_when_l1_exhausted`: when `true` and the cached
+  preflight (`<vault>/data/quota_probe.json`) reports every `cost: "free"` rung
+  as `exhausted`/`unreachable`, `layer_guard.py` permits the top-level session
+  with a warning naming the down rungs and probe timestamp.
+- `worker_ladder`: ordered fallback rungs (`channel`, `model`, `cost`, optional
+  `requires_env`). `requires_env` defaults ON for interactive TTY sessions and
+  OFF when unattended (`CI` or non-TTY). Each hop emits a visible warning line
+  to stderr, and entries matching `never_auto` are never entered automatically.
+- `probe_timeout_s` / `probe_cache_ttl_s`: tune `delegate.py --quota` probing.
+  A probe timeout is inferred as `exhausted`, not `unreachable`.
+- **Advisory cache & dispatch lock:** cached `ok` never suppresses a real
+  `QUOTA_EXHAUSTED` at dispatch time; real exhaustion invalidates the cache
+  immediately. Dispatches to shared `cost: "free"` channels serialize on
+  `<vault>/data/dispatch.lock` (stale-lock detection via PID check + 600 s age).
+- **Ledger & scorecard:** worker runs record `channel`, `ladder_rung`, and
+  `fallback_reason`; `--scorecard` prints a footer showing how often runs fell
+  back off the primary `$0` rung.
+
 ## 6. Pre-router (mechanical delegation)
 
 Two mechanisms so grunt work leaves Opus *without* being asked each time:

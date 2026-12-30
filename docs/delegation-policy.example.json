@@ -1,0 +1,30 @@
+{
+  "_comment": "Example delegation policy for ai-router (T-1000). Place at <vault>/data/delegation_policy.json.",
+  "enforce_layer2": true,
+  "layer2_model": "sonnet",
+  "allow_architect_as_reviewer_when_l1_exhausted": true,
+  "worker_ladder": [
+    {
+      "channel": "agy",
+      "model": "gemini-flash",
+      "cost": "free"
+    },
+    {
+      "channel": "agy",
+      "model": "claude-sonnet-4-6",
+      "cost": "free"
+    },
+    {
+      "channel": "claude-cli",
+      "model": "sonnet",
+      "cost": "claude-subscription",
+      "requires_env": "AI_ROUTER_ALLOW_CLAUDE_FALLBACK"
+    }
+  ],
+  "never_auto": [
+    "deepseek-*",
+    "minimax*"
+  ],
+  "probe_timeout_s": 25,
+  "probe_cache_ttl_s": 300
+}

@@ -438,3 +438,45 @@ def test_tok_per_run_with_zero_cache(tmp_path):
 
     tok_run_idx = headers.index("tok/run")
     assert row[tok_run_idx] == "500"
+
+
+def test_ladder_fallbacks_footer_present_when_tracked(tmp_path):
+    audit_file = _write_ledger(
+        tmp_path / "audit.log",
+        [
+            {
+                "ts": "2026-09-13T10:00:00+00:00",
+                "mode": "worker",
+                "model_asked": "gemini-flash",
+                "ladder_rung": 0,
+                "fallback_reason": None,
+                "verify_status": "PASS",
+            },
+            {
+                "ts": "2026-09-13T10:05:00+00:00",
+                "mode": "worker",
+                "model_asked": "claude-sonnet-4-6",
+                "ladder_rung": 1,
+                "fallback_reason": "quota_exhausted: agy/gemini-flash",
+                "verify_status": "PASS",
+            },
+        ],
+    )
+    out = sc.show_scorecard(audit_file)
+    assert "Ladder fallbacks (off primary $0 rung): 1/2 (50.0%)" in out
+
+
+def test_ladder_fallbacks_footer_absent_without_ladder_fields(tmp_path):
+    audit_file = _write_ledger(
+        tmp_path / "audit.log",
+        [
+            {
+                "ts": "2026-09-13T10:00:00+00:00",
+                "mode": "worker",
+                "model_asked": "gemini-flash",
+                "verify_status": "PASS",
+            },
+        ],
+    )
+    out = sc.show_scorecard(audit_file)
+    assert "Ladder fallbacks" not in out
