@@ -1,0 +1,10 @@
+global:
+  scrape_interval: 30s
+  evaluation_interval: 30s
+
+scrape_configs:
+  - job_name: ai-router
+    metrics_path: /metrics
+    static_configs:
+      - targets:
+          - host.docker.internal:9108

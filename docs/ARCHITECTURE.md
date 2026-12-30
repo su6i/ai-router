@@ -12,7 +12,7 @@
 | Schema & Ingest | **Done** | Postgres ledger per WO 0007 |
 | Cost Report | **Done** | SQL aggregations per WO 0002 |
 | Budget Caps | **Done** | Enforced per WO 0003 |
-| Prometheus Exporter | **Parked** | Phase 2 parked until stable |
+| Prometheus Exporter | **Done (T-984)** | Stdlib-only `src/prometheus_metrics.py` + `monitoring/` configs (`--profile monitoring`) |
 | Semantic Cache / RAG | **Rejected/Shipped** | Phase 3a (rules retrieval) and Phase 3b (code retrieval, `r code` — see [CODE-RAG.md](CODE-RAG.md)) shipped; semantic response caching (Phase 3c) stays rejected |
 
 ## 1. Why this exists
@@ -80,7 +80,7 @@ Prometheus, Grafana, migrations, 12-factor config, headless runtime).
 | **Postgres + pgvector** | `pgvector/pgvector:pg17` | System of record. `usage` (ledger) + `prompt_cache` (RAG). |
 | **ingest** | Python + psycopg | Idempotent load of `audit.log` → `usage` (INSERT … ON CONFLICT DO NOTHING on `response_id`). |
 | **cost dashboard** | Python + psycopg | `amir router cost` — ad-hoc SQL aggregations (run/session/commit/project/model × day/week/month/year). |
-| **exporter** | Python + prometheus_client | Long-running; reads `usage`, exposes `/metrics`. Solves the "CLI is too short-lived to scrape" problem — Postgres stays the single source of truth. |
+| **exporter** | `src/prometheus_metrics.py` (stdlib-only) | Zero-dependency Prometheus 0.0.4 text exposition exporter for guard decision/fail-open metrics (`src/guard_metrics.py::aggregate_guard_events`) and RAG collection freshness (`src/rag_ingest.py::rag_freshness`, fail-open to `ai_router_rag_db_up 0`). Supports `--once`, atomic `--write-textfile`, and `--serve` (`/metrics`, `/healthz` on port 9108). |
 | **Prometheus** | `prom/prometheus` | Scrapes the exporter; stores time-series. |
 | **Grafana** | `grafana/grafana` | Dashboards provisioned as code. Two data sources: Prometheus (graphs) + Postgres (detail tables). |
 | **semantic cache / RAG** | pgvector + local embeddings | Pre-router interception (see §6). |
@@ -395,7 +395,7 @@ because near-identical prompts can need different answers as code changes.
 
 - **Phase 1 — data plane:** Postgres+pgvector (Docker/Colima) + schema + ingest +
   `amir router cost` (SQL). Everything else depends on this.
-- **Phase 2 — observability:** exporter + Prometheus + Grafana (dashboards-as-code). **(Parked)**
+- **Phase 2 — observability:** stdlib-only exporter (`src/prometheus_metrics.py`) + Prometheus + Grafana configs under `monitoring/` (`docker compose --profile monitoring up -d`). **(Shipped — RAG & guard metrics, T-984)**
 - **Phase 3a — Retrieval context loading:** local embedder (intfloat/multilingual-e5-small) + pgvector rules/sessions index. **(Shipped)**
 - **Phase 3b — Code retrieval:** AST-chunked code index (`src/code_index.py`, tree-sitter) + static call graph in the same pgvector store; `r code` CLI + `code_lookup` MCP tool. Design/economics: [CODE-RAG.md](CODE-RAG.md). **(Shipped)**
 - **Phase 3c — Semantic response cache:** semantic matching for exact-hash fallback. **(Rejected)**
