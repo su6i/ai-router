@@ -426,8 +426,15 @@ def handle_delegate_research(args: dict) -> dict:
             "file, and do not run git."
         )
         with contextlib.redirect_stdout(io.StringIO()):
-            envelope = d.agent_delegate(task, runner="agy", model=model,
-                                        workdir=scratch, via="mcp")
+            envelope = d.agent_delegate(
+                task,
+                runner="agy",
+                model=model,
+                workdir=scratch,
+                via="mcp",
+                no_verify_reason="research mode: read-only by construction, no files declared",
+                is_research=True,
+            )
         # agent_delegate returns a run-status envelope and parks the model's actual
         # text in a log file. A research caller wants the ANSWER, so unwrap it —
         # falling back to the envelope if the log is unreadable, never returning a

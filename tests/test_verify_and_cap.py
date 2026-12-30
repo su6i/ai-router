@@ -174,3 +174,69 @@ def test_agent_escape_hatch_accepted(isolated_paths, tmp_path):
         no_verify_reason="spike, no tests yet",
     )
     assert "COMPLETED" in out
+
+
+def test_agent_is_research_bypasses_code_target_heuristic(isolated_paths, tmp_path, monkeypatch):
+    fake_agy = create_fake_bin(isolated_paths, "agy", "#!/usr/bin/env python3\nprint('research answer')\n")
+    monkeypatch.setenv("AI_ROUTER_AGY_BIN", str(fake_agy))
+    out = d.agent_delegate("task", runner="agy", workdir=tmp_path, is_research=True)
+    assert "COMPLETED" in out
+
+
+def test_research_mode_agy_path_accepted_without_verify(isolated_paths, monkeypatch):
+    mcp_dir = str(Path(__file__).resolve().parent.parent / "mcp")
+    if mcp_dir not in sys.path:
+        sys.path.insert(0, mcp_dir)
+    import server
+
+    fake_agy = create_fake_bin(isolated_paths, "agy", "#!/usr/bin/env python3\nprint('the answer is 42')\n")
+    monkeypatch.setenv("AI_ROUTER_AGY_BIN", str(fake_agy))
+    monkeypatch.setattr(d, "MODELS", d.MODELS.copy())
+    monkeypatch.setattr(d, "router_default", lambda kind: "gemini-4-hydrogen-low")
+    monkeypatch.setattr(d, "agy_served_models", lambda *a, **kw: ["gemini-4-hydrogen-low"])
+    monkeypatch.setattr(d, "is_channel_enabled", lambda runner: True)
+    monkeypatch.setattr(d, "check_budget", lambda *a, **kw: None)
+    monkeypatch.setattr(server, "d", d)
+
+    res = server.handle_delegate_research({"question": "what is 6x7?"})
+    text = res["content"][0]["text"]
+    assert "the answer is 42" in text
+    assert text.endswith("\n\ncost: $0.000000 (agy — subscription quota)")
+
+    rec = json.loads(d.AUDIT.read_text().strip().splitlines()[-1])
+    assert "research mode" in (rec.get("no_verify_reason") or "")
+    assert rec["verify_present"] is False
+
+
+def test_research_mode_grok_path_accepted_without_verify(monkeypatch):
+    mcp_dir = str(Path(__file__).resolve().parent.parent / "mcp")
+    if mcp_dir not in sys.path:
+        sys.path.insert(0, mcp_dir)
+    import server
+
+    monkeypatch.setattr(d, "MODELS", d.MODELS.copy())
+    monkeypatch.setitem(d.MODELS, "test-grok", {
+        "api": "grok-test", "provider": "xai",
+        "cin": 0.0, "cout": 0.0, "key": "XAI_API_KEY",
+        "quota_channel": "xai-api",
+    })
+    monkeypatch.setitem(d.ALIASES, "test-grok", "test-grok")
+    monkeypatch.setattr(d, "delegate", lambda *a, **kw: "grok says 42")
+    monkeypatch.setattr(d, "get_last_cost", lambda: 0.012345)
+    monkeypatch.setattr(server, "d", d)
+
+    res = server.handle_delegate_research({"question": "what is 6x7?", "model": "test-grok"})
+    text = res["content"][0]["text"]
+    assert text == "grok says 42\n\ncost: $0.012345"
+
+
+def test_delegate_research_schema_has_no_verify_fields():
+    mcp_dir = str(Path(__file__).resolve().parent.parent / "mcp")
+    if mcp_dir not in sys.path:
+        sys.path.insert(0, mcp_dir)
+    import server
+
+    tool = next(t for t in server.TOOLS if t["name"] == "delegate_research")
+    props = tool["inputSchema"]["properties"]
+    assert "verify" not in props
+    assert "no_verify_reason" not in props

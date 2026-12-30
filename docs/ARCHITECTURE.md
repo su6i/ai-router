@@ -160,7 +160,13 @@ one row per model.
 call that would write a code file (`.py .js .ts .tsx .jsx .sh .go .rs`) and carries
 no `--verify` aborts BEFORE the provider is ever called — a rejected run costs zero
 tokens. The one escape hatch is an explicit, logged `--no-verify-reason "<text>"`
-(empty/whitespace rejected); docs/text-only runs need neither. A per-delegation file
+(empty/whitespace rejected); docs/text-only runs need neither. When a delegation
+declares no target at all, the default is "assume code" (so open-ended
+`delegate_agent` runs must pass `--verify` or `--no-verify-reason`), except in
+research mode (`is_research=True`, set by `handle_delegate_research` on its
+agy-routed path alongside an implicit `no_verify_reason="research mode: read-only
+by construction, no files declared"`), since research calls write no files (T-1002).
+A per-delegation file
 cap (default 8, `AI_ROUTER_MAX_FILES_PER_RUN` / `--max-files`) aborts the same way
 before the call — a flash-class model loses the thread across large fan-outs (rule
 070 evidence: Arix Sense 0005, 13 blocking defects). A second cap bounds the

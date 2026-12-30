@@ -2060,7 +2060,8 @@ def run_verify(cmd: str, cwd: Path):
     return ok, output, time.time() - t0, returncode
 
 
-def _targets_look_like_code(files_arg: str, allow_write_arg: str) -> bool:
+def _targets_look_like_code(files_arg: str, allow_write_arg: str,
+                            is_research: bool = False) -> bool:
     """True when a declared write target (from EITHER --files or
     --allow-write — allow_write_arg is the actual write-permission boundary,
     so a broad glob there counts just as much as a literal path in --files)
@@ -2069,11 +2070,17 @@ def _targets_look_like_code(files_arg: str, allow_write_arg: str) -> bool:
     the safe default there is "assume code", since agent mode exists
     specifically for multi-step coding tasks over unknown files).
 
+    Research-mode calls (`is_research=True`) are read-only by construction
+    and never write code, so they bypass the "no declared target => assume
+    code" heuristic (T-1002).
+
     A glob with no literal extension (e.g. "docs/**", "src/**") proves
     nothing either way per the DoD's literal "matches a code extension"
     wording, so it is not itself treated as code — but it also does not
     clear a run that has a genuine code-extension candidate alongside it.
     """
+    if is_research:
+        return False
     candidates = [f.strip() for f in (files_arg or "").split(",") if f.strip()]
     candidates += [p.strip() for p in (allow_write_arg or "").split(",") if p.strip()]
     if not candidates:
@@ -2134,7 +2141,8 @@ def _resolve_max_tokens_per_run(max_tokens_per_run: int | None) -> int:
 def _enforce_verify_and_cap(files_arg: str, allow_write_arg: str, verify_cmd: str,
                              no_verify_reason: str | None, max_files: int | None,
                              project_root: Path | None = None,
-                             max_input_bytes: int | None = None) -> None:
+                             max_input_bytes: int | None = None,
+                             is_research: bool = False) -> None:
     """T-954 mechanical pre-call gate. MUST be the first thing a delegation
     entry point does — before check_budget, before resolve_model, before any
     provider call. Raises ValueError (never sys.exit — callers already catch
@@ -2148,7 +2156,7 @@ def _enforce_verify_and_cap(files_arg: str, allow_write_arg: str, verify_cmd: st
         )
 
     if not verify_cmd and (no_verify_reason is None or not no_verify_reason.strip()):
-        if _targets_look_like_code(files_arg, allow_write_arg):
+        if _targets_look_like_code(files_arg, allow_write_arg, is_research=is_research):
             raise ValueError(
                 "this delegation would write code with no --verify given (T-954: "
                 "an unverified code run is a delegation whose only quality signal "
@@ -2891,7 +2899,7 @@ def _write_agent_audit(model, echoed, project, commit, files_changed_count, veri
         fh.write(json.dumps(rec) + "\n")
 
 
-def agent_delegate(task: str, runner: str = "agy", model: str | None = None, workdir: str | Path | None = None, verify_cmd: str = "", via: str | None = None, estimate: bool = False, timeout_s: int = 600, no_verify_reason: str | None = None) -> str:
+def agent_delegate(task: str, runner: str = "agy", model: str | None = None, workdir: str | Path | None = None, verify_cmd: str = "", via: str | None = None, estimate: bool = False, timeout_s: int = 600, no_verify_reason: str | None = None, is_research: bool = False) -> str:
     import signal
     import tempfile
 
@@ -2955,7 +2963,8 @@ def agent_delegate(task: str, runner: str = "agy", model: str | None = None, wor
         check_budget(project, None, print_estimate=True, model_spec=spec)
         return "estimate only"
 
-    _enforce_verify_and_cap("", "", verify_cmd, no_verify_reason, None)
+    _enforce_verify_and_cap("", "", verify_cmd, no_verify_reason, None,
+                            is_research=is_research)
 
     check_budget(project, None, model_spec=spec)
 
