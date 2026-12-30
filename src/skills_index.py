@@ -1,5 +1,6 @@
 import argparse
 import hashlib
+import json
 import os
 from pathlib import Path
 import sys
@@ -20,7 +21,9 @@ from tokenizers import Tokenizer
 # `python -m src.skills_index` or get imported by mcp/server.py, whose
 # sys.path already carries src/.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from delegate import load_env, project_info  # noqa: E402
+import delegate  # noqa: E402
+from delegate import DATA_DIR, load_env, project_info  # noqa: E402
+import repo_identity  # noqa: E402
 from rules_index import get_model, _hf_file  # noqa: E402
 
 _TOKENIZER = None
@@ -36,6 +39,61 @@ def _get_tokenizer():
     if _TOKENIZER is None:
         _TOKENIZER = _load_tokenizer()
     return _TOKENIZER
+
+
+def get_installed_skills_root() -> Path:
+    """Installed skills root directory.
+
+    Resolves in this order:
+    1. AI_ROUTER_INSTALLED_SKILLS_ROOT env var
+    2. <vault>/data/installed_skills_root.json (tolerates {"root": "/path"} or bare string)
+    3. Default: Path.home() / ".claude" / "skills"
+    """
+    env_root = os.environ.get("AI_ROUTER_INSTALLED_SKILLS_ROOT")
+    if env_root:
+        return Path(env_root).expanduser()
+
+    data_dir = getattr(delegate, "DATA_DIR", DATA_DIR)
+    cfg_path = data_dir / "installed_skills_root.json"
+    if cfg_path.exists():
+        try:
+            data = json.loads(cfg_path.read_text("utf-8"))
+            val = data.get("root") if isinstance(data, dict) else data
+            if isinstance(val, str) and val.strip():
+                return Path(val).expanduser()
+            print(
+                f"skills_index: bad {cfg_path}, falling back to default root: unexpected content {data!r}",
+                file=sys.stderr,
+            )
+        except Exception as e:
+            print(
+                f"skills_index: bad {cfg_path}, falling back to default root: {e}",
+                file=sys.stderr,
+            )
+
+    return Path.home() / ".claude" / "skills"
+
+
+def get_installed_only_skills(installed_root: Path, constitution_skills_dir: Path) -> list[Path]:
+    """Return sorted list of SKILL.md paths in installed_root that have no matching constitution skill.
+
+    A subdirectory is included only if:
+    - It contains a SKILL.md file
+    - No <name>.md exists in constitution_skills_dir (where <name> is the subdirectory name)
+    Returns [] if installed_root does not exist.
+    """
+    if not installed_root.exists() or not installed_root.is_dir():
+        return []
+
+    res = []
+    for item in sorted(installed_root.iterdir()):
+        if item.is_dir():
+            skill_md = item / "SKILL.md"
+            if skill_md.is_file():
+                sibling = constitution_skills_dir / f"{item.name}.md"
+                if not sibling.exists():
+                    res.append(skill_md)
+    return res
 
 
 def init_db(conn):
@@ -123,15 +181,13 @@ def chunk_markdown(text, max_tokens=300):
 
 
 def ingest(force: bool = False, target_file: Path | None = None,
-           root: Path | None = None, prune: bool = True) -> dict:
+           root: Path | None = None, prune: bool = True,
+           installed_root: Path | None = None) -> dict:
     load_env()
-    repo_name, commit = project_info()
+    repo_name, _ = project_info()
 
     if not repo_name:
         repo_name = "ai-router"
-
-    if not commit:
-        commit = "unknown"
 
     stats = {"files_seen": 0, "chunks_written": 0, "chunks_deleted": 0, "skipped": 0, "total_chunks": 0, "total_docs": 0}
 
@@ -147,14 +203,50 @@ def ingest(force: bool = False, target_file: Path | None = None,
     if not dsn:
         raise RuntimeError("POSTGRES_DSN not set")
 
-    target_files = []
+    target_items: list[tuple[Path, str, str]] = []
     if target_file is not None:
         if target_file.exists() and target_file.is_file() and target_file.suffix == ".md":
-            target_files.append(target_file)
+            try:
+                rel_path = str(target_file.resolve().relative_to(repo_path.resolve()))
+            except ValueError:
+                rel_path = str(target_file)
+            file_commit = repo_identity.git_head_commit(skills_dir.parent)
+            target_items.append((target_file, rel_path, file_commit))
     else:
+        constitution_commit = repo_identity.git_head_commit(skills_dir.parent)
         for md in sorted(skills_dir.glob("*.md")):
             if md.is_file():
-                target_files.append(md)
+                try:
+                    rel_path = str(md.resolve().relative_to(repo_path.resolve()))
+                except ValueError:
+                    rel_path = str(md)
+                target_items.append((md, rel_path, constitution_commit))
+
+        if installed_root is not None:
+            actual_installed_root = installed_root
+        elif root is not None:
+            actual_installed_root = root / ".claude" / "skills"
+        else:
+            actual_installed_root = get_installed_skills_root()
+
+        installed_skills = get_installed_only_skills(actual_installed_root, skills_dir)
+        for skill_md in installed_skills:
+            skill_dir = skill_md.parent
+            skill_name = skill_dir.name
+            target_items.append((skill_md, f"installed/{skill_name}/SKILL.md", "installed"))
+
+            ref_dir = skill_dir / "references"
+            if ref_dir.exists() and ref_dir.is_dir():
+                for ref_file in sorted(ref_dir.rglob("*.md")):
+                    if not ref_file.is_file():
+                        continue
+                    rel_to_skill = ref_file.relative_to(skill_dir)
+                    if "fa" in rel_to_skill.parts or ref_file.name.endswith(".fa.md"):
+                        continue
+                    relpath = str(ref_file.relative_to(ref_dir))
+                    target_items.append(
+                        (ref_file, f"installed/{skill_name}/references/{relpath}", "installed")
+                    )
 
     with psycopg.connect(dsn) as conn:
         init_db(conn)
@@ -162,11 +254,7 @@ def ingest(force: bool = False, target_file: Path | None = None,
         model = get_model()
 
         indexed_paths = []
-        for filepath in target_files:
-            try:
-                rel_path = str(filepath.resolve().relative_to(repo_path.resolve()))
-            except ValueError:
-                rel_path = str(filepath)
+        for filepath, rel_path, file_commit in target_items:
             indexed_paths.append(rel_path)
 
             text = filepath.read_text()
@@ -199,10 +287,10 @@ def ingest(force: bool = False, target_file: Path | None = None,
                     )
                     row = cur.fetchone()
                     if row:
-                        if row[1] != commit:
+                        if row[1] != file_commit:
                             cur.execute(
                                 "UPDATE skill_chunks SET repo_commit = %s WHERE id = %s",
-                                (commit, row[0])
+                                (file_commit, row[0])
                             )
                         continue
 
@@ -211,7 +299,7 @@ def ingest(force: bool = False, target_file: Path | None = None,
                     cur.execute(
                         "INSERT INTO skill_chunks (repo, path, heading, start_line, chunk, chunk_sha, repo_commit, embedding) "
                         "VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
-                        (repo_name, rel_path, chunk["heading"], chunk["start_line"], chunk_text, chunk_sha, commit, str(emb))
+                        (repo_name, rel_path, chunk["heading"], chunk["start_line"], chunk_text, chunk_sha, file_commit, str(emb))
                     )
                     stats["chunks_written"] += 1
 

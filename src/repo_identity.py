@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+import subprocess
 
 
 class InvalidRepoIdentity(ValueError):
@@ -78,3 +79,20 @@ def reject_flag_like(value: str):
             f"check for a missing argument or a stray '--' before it"
         )
     return value
+
+
+def git_head_commit(repo_dir: Path | str) -> str:
+    """Full HEAD commit hash of the git repo at repo_dir; 'unknown' on any
+    failure (not a repo, git missing, timeout). Read-only — never fetches."""
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(repo_dir), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout.strip()
+    except Exception:
+        pass
+    return "unknown"

@@ -606,6 +606,181 @@ def check_postgres():
         print("WARN  postgres  Postgres not reachable — start it first: colima start")
         return True
 
+def _load_skills_index():
+    """Import src/skills_index.py under single module identity."""
+    src_dir = str(REPO_ROOT / "src")
+    added = False
+    if src_dir not in sys.path:
+        sys.path.insert(0, src_dir)
+        added = True
+    try:
+        import skills_index
+
+        return skills_index
+    finally:
+        if added and sys.path and sys.path[0] == src_dir:
+            sys.path.pop(0)
+
+
+def _count_source_skill_files(installed_root: Path, constitution_skills_dir: Path) -> int:
+    """Count all source skill files that skills_index.ingest() indexes."""
+    si = _load_skills_index()
+    count = 0
+    if constitution_skills_dir.exists() and constitution_skills_dir.is_dir():
+        count += sum(1 for md in constitution_skills_dir.glob("*.md") if md.is_file())
+    for skill_md in si.get_installed_only_skills(installed_root, constitution_skills_dir):
+        count += 1
+        skill_dir = skill_md.parent
+        ref_dir = skill_dir / "references"
+        if ref_dir.exists() and ref_dir.is_dir():
+            for ref_file in ref_dir.rglob("*.md"):
+                if not ref_file.is_file():
+                    continue
+                rel_to_skill = ref_file.relative_to(skill_dir)
+                if "fa" in rel_to_skill.parts or ref_file.name.endswith(".fa.md"):
+                    continue
+                count += 1
+    return count
+
+
+def check_installed_only_skills(
+    installed_root: Path | None = None,
+    constitution_skills_dir: Path | None = None,
+) -> bool:
+    """WARN listing skill names installed outside the constitution."""
+    try:
+        si = _load_skills_index()
+        inst = installed_root if installed_root is not None else si.get_installed_skills_root()
+        const_dir = (
+            constitution_skills_dir
+            if constitution_skills_dir is not None
+            else REPO_ROOT / ".agent" / "constitution" / "skills"
+        )
+        installed_only = si.get_installed_only_skills(inst, const_dir)
+    except Exception as e:
+        print(f"WARN  skills-installed-only  Could not inspect skills: {e}")
+        return True
+
+    if installed_only:
+        names = ", ".join(p.parent.name for p in installed_only)
+        print(
+            f"WARN  skills-installed-only  {len(installed_only)} installed-only "
+            f"skill(s) not in constitution: {names}"
+        )
+        return True
+    print("OK  skills-installed-only  No installed-only skills outside constitution")
+    return True
+
+
+def check_constitution_branch(constitution_dir: Path | None = None) -> bool:
+    """WARN when constitution HEAD != main or local main is behind local origin/main.
+
+    Local refs only — never runs git fetch or touches the network.
+    """
+    cdir = constitution_dir if constitution_dir is not None else REPO_ROOT / ".agent" / "constitution"
+    if not cdir.exists():
+        print(f"WARN  constitution-branch  Constitution dir not found: {cdir}")
+        return True
+
+    resolved = cdir.resolve()
+    try:
+        head_res = subprocess.run(
+            ["git", "-C", str(resolved), "rev-parse", "--abbrev-ref", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except Exception as e:
+        print(f"WARN  constitution-branch  Could not inspect constitution git HEAD: {e}")
+        return True
+
+    if head_res.returncode != 0:
+        print(f"WARN  constitution-branch  Not a git repo: {resolved}")
+        return True
+
+    branch = head_res.stdout.strip()
+    warnings: list[str] = []
+    if branch != "main":
+        warnings.append(f"HEAD is on '{branch}' (expected 'main')")
+
+    try:
+        behind_res = subprocess.run(
+            ["git", "-C", str(resolved), "rev-list", "--count", "main..origin/main"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if behind_res.returncode == 0 and behind_res.stdout.strip().isdigit():
+            behind = int(behind_res.stdout.strip())
+            if behind > 0:
+                warnings.append(f"local main is {behind} commit(s) behind local origin/main")
+    except Exception:
+        pass
+
+    if warnings:
+        print(f"WARN  constitution-branch  {'; '.join(warnings)}")
+        return True
+    print("OK  constitution-branch  Constitution is on main and not behind local origin/main")
+    return True
+
+
+def check_skills_index_sync(
+    installed_root: Path | None = None,
+    constitution_skills_dir: Path | None = None,
+    dsn: str | None = None,
+) -> bool:
+    """FAIL when indexed skill docs != source skill files."""
+    try:
+        si = _load_skills_index()
+        inst = installed_root if installed_root is not None else si.get_installed_skills_root()
+        const_dir = (
+            constitution_skills_dir
+            if constitution_skills_dir is not None
+            else REPO_ROOT / ".agent" / "constitution" / "skills"
+        )
+        source_count = _count_source_skill_files(inst, const_dir)
+    except Exception as e:
+        print(f"WARN  skills-index-sync  Could not count source skill files: {e}")
+        return True
+
+    actual_dsn = dsn or os.environ.get("POSTGRES_DSN") or os.environ.get("DATABASE_URL")
+    if not actual_dsn:
+        sys.path.insert(0, str(REPO_ROOT / "src"))
+        try:
+            import delegate
+
+            delegate.load_env()
+        except Exception:
+            pass
+        finally:
+            sys.path.pop(0)
+        actual_dsn = os.environ.get("POSTGRES_DSN") or os.environ.get("DATABASE_URL")
+
+    if not actual_dsn:
+        print("WARN  skills-index-sync  POSTGRES_DSN not set — skipping")
+        return True
+
+    try:
+        import psycopg
+
+        with psycopg.connect(actual_dsn, connect_timeout=2) as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT count(*) FROM ingested_files WHERE collection = 'skills'")
+                indexed_count = cur.fetchone()[0]
+    except Exception:
+        print("WARN  skills-index-sync  Postgres not reachable — skipping")
+        return True
+
+    if indexed_count != source_count:
+        print(
+            f"FAIL  skills-index-sync  Indexed skill docs ({indexed_count}) != "
+            f"source skill files ({source_count})"
+        )
+        return False
+    print(f"OK  skills-index-sync  Indexed skill docs match source skill files ({source_count})")
+    return True
+
+
 class CaptureOutput:
     def __init__(self):
         self.ok = 0
@@ -649,6 +824,9 @@ def main():
         check_launchd()
         check_vault_env()
         check_postgres()
+        check_installed_only_skills()
+        check_constitution_branch()
+        check_skills_index_sync()
     finally:
         sys.stdout = orig_stdout
         

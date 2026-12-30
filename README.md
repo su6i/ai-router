@@ -62,6 +62,9 @@ INFO-level lines.
 - **launchd**: Checks background sync plists are installed and running cleanly.
 - **vault-env**: Verifies all required API keys defined by the router exist in the vault's `.env` files.
 - **postgres**: Verifies the Postgres database is reachable.
+- **skills-installed-only**: Warns with the names of any installed skills (`~/.claude/skills` or configured root) that have no matching file in `.agent/constitution/skills/`.
+- **constitution-branch**: Warns (local refs only, never `git fetch`) if the constitution clone's `HEAD` is not `main` or local `main` is behind local `origin/main`.
+- **skills-index-sync**: Fails when the indexed skill doc count (`ingested_files` where `collection = 'skills'`) does not match the source skill files count.
 
 ```bash
 # Run checks

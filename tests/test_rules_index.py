@@ -166,6 +166,8 @@ def test_retrieval_sanity(monkeypatch):
     # other's rows even though they share the "ai_router_test" schema.
     repo_name = f"test-retrieval-sanity-{uuid.uuid4().hex}"
     monkeypatch.setattr(ri, "project_info", lambda: (repo_name, "fixture"))
+    import code_index
+    monkeypatch.setattr(code_index, "get_repo_roots", lambda: [fixture_dir])
     monkeypatch.chdir(fixture_dir)
 
     dsn = os.environ["POSTGRES_DSN"]
@@ -194,3 +196,124 @@ def test_retrieval_sanity(monkeypatch):
         import psycopg
         with psycopg.connect(dsn, autocommit=True) as conn:
             conn.execute("DELETE FROM rules_chunks WHERE repo = %s", (repo_name,))
+
+
+def test_collect_repo_docs_exclusions(tmp_path):
+    repo = tmp_path / "sample-repo"
+    (repo / "docs" / "fa").mkdir(parents=True)
+    (repo / "docs" / "legacy").mkdir(parents=True)
+    (repo / "docs" / "sub").mkdir(parents=True)
+    (repo / "docs" / "ARCHITECTURE.md").write_text("# Arch\n")
+    (repo / "docs" / "sub" / "guide.md").write_text("# Guide\n")
+    (repo / "docs" / "guide.fa.md").write_text("# FA\n")
+    (repo / "docs" / "fa" / "intro.md").write_text("# FA dir\n")
+    (repo / "docs" / "legacy" / "old.md").write_text("# Legacy\n")
+    (repo / "CLAUDE.md").write_text("# Claude\n")
+    (repo / "ARCHITECTURE.md").write_text("# Root Arch\n")
+    (repo / "README.md").write_text("# Ignored root readme\n")
+
+    docs = ri._collect_repo_docs(repo)
+    rel_paths = [rel for _, rel in docs]
+    assert rel_paths == [
+        "docs/ARCHITECTURE.md",
+        "docs/sub/guide.md",
+        "CLAUDE.md",
+        "ARCHITECTURE.md",
+    ]
+
+
+def test_ingest_per_repo_docs_and_provenance(tmp_path, monkeypatch):
+    import numpy as np
+    import psycopg
+
+    # Main repo (ai-router) with constitution rules and docs
+    const_repo = tmp_path / "agent-constitution"
+    (const_repo / "rules").mkdir(parents=True)
+    (const_repo / "rules" / "000-core.md").write_text("# Core\nRule body text.\n")
+
+    main_repo = tmp_path / "ai-router"
+    (main_repo / ".agent").mkdir(parents=True)
+    (main_repo / ".agent" / "constitution").symlink_to(const_repo)
+    (main_repo / "docs").mkdir()
+    (main_repo / "docs" / "ARCHITECTURE.md").write_text("# Main Arch\nMain architecture.\n")
+    (main_repo / "CLAUDE.md").write_text("# Claude\nMain claude.\n")
+
+    # Second repo with its own docs and ARCHITECTURE.md
+    other_repo = tmp_path / "other-proj"
+    (other_repo / "docs").mkdir(parents=True)
+    (other_repo / "docs" / "ARCHITECTURE.md").write_text("# Other Arch\nOther architecture.\n")
+    (other_repo / "ARCHITECTURE.md").write_text("# Other Root Arch\nRoot arch.\n")
+
+    commits = {
+        const_repo.resolve(): "a" * 40,
+        main_repo.resolve(): "b" * 40,
+        other_repo.resolve(): "c" * 40,
+    }
+    monkeypatch.setattr(ri, "git_head_commit", lambda p: commits.get(Path(p).resolve(), "unknown"))
+    monkeypatch.setattr(ri, "project_info", lambda: ("ai-router", "z" * 40))
+    monkeypatch.setattr(ri, "load_env", lambda: None)
+    monkeypatch.setenv("POSTGRES_DSN", "postgresql://dummy")
+    monkeypatch.chdir(main_repo)
+
+    class FakeModel:
+        def embed(self, texts, prefix=""):
+            return np.zeros((len(texts), 384))
+
+    monkeypatch.setattr(ri, "get_model", lambda: FakeModel())
+
+    class FakeTokenizer:
+        def encode(self, text):
+            return type("Enc", (), {"ids": text.split()})()
+
+    monkeypatch.setattr(ri, "_get_tokenizer", lambda: FakeTokenizer())
+
+    executed = []
+
+    class FakeCursor:
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def execute(self, sql, params=None):
+            self._last_sql = sql.strip()
+            executed.append((self._last_sql, params))
+        def fetchone(self):
+            if self._last_sql.startswith("SELECT count(*)"):
+                return (0,)
+            return None
+        def fetchall(self):
+            return []
+
+    class FakeConn:
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def cursor(self): return FakeCursor()
+        def commit(self): pass
+
+    monkeypatch.setattr(psycopg, "connect", lambda *a, **kw: FakeConn())
+
+    ri.ingest(force=True, repo_roots=[main_repo, other_repo])
+
+    inserts = [
+        params for sql, params in executed
+        if sql.startswith("INSERT INTO rules_chunks")
+    ]
+    by_repo_path = {(p[0], p[1]): p[6] for p in inserts}
+
+    # Honest per-repo commit provenance
+    assert by_repo_path[("ai-router", "ai-router/docs/ARCHITECTURE.md")] == "b" * 40
+    assert by_repo_path[("ai-router", "ai-router/CLAUDE.md")] == "b" * 40
+    assert by_repo_path[("other-proj", "other-proj/docs/ARCHITECTURE.md")] == "c" * 40
+    assert by_repo_path[("other-proj", "other-proj/ARCHITECTURE.md")] == "c" * 40
+
+    # Constitution rule gets constitution commit, NOT ai-router commit
+    const_rule_keys = [k for k in by_repo_path if "000-core.md" in k[1]]
+    assert len(const_rule_keys) == 1
+    assert by_repo_path[const_rule_keys[0]] == "a" * 40
+
+    # Bare-path migration ran for ai-router docs
+    migrations = [
+        params for sql, params in executed
+        if sql.startswith("UPDATE rules_chunks SET path = %s")
+    ]
+    migrated_pairs = {(p[1], p[2], p[0]) for p in migrations}
+    assert ("ai-router", "docs/ARCHITECTURE.md", "ai-router/docs/ARCHITECTURE.md") in migrated_pairs
+    assert ("ai-router", "CLAUDE.md", "ai-router/CLAUDE.md") in migrated_pairs

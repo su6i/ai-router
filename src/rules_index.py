@@ -27,6 +27,11 @@ from huggingface_hub import hf_hub_download, try_to_load_from_cache
 # sys.path already carries src/.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from delegate import load_env, project_info  # noqa: E402
+from repo_identity import (  # noqa: E402
+    InvalidRepoIdentity,
+    git_head_commit,
+    validate_repo_name,
+)
 
 _TOKENIZER = None
 
@@ -276,24 +281,45 @@ def chunk_markdown(text, max_tokens=300):
     emit_chunk(len(lines))
     return chunks
 
-def ingest(force: bool = False) -> dict:
+def _collect_repo_docs(repo_root: Path) -> list[tuple[Path, str]]:
+    """Collect (abs_path, repo_rel_path) for docs/**/*.md (excluding fa/, *.fa.md, legacy/),
+    plus root CLAUDE.md and ARCHITECTURE.md."""
+    docs: list[tuple[Path, str]] = []
+    docs_dir = repo_root / "docs"
+    if docs_dir.exists() and docs_dir.is_dir():
+        for md in sorted(docs_dir.rglob("*.md")):
+            if not md.is_file():
+                continue
+            rel_to_docs = md.relative_to(docs_dir)
+            if (
+                "fa" in rel_to_docs.parts
+                or md.name.endswith(".fa.md")
+                or "legacy" in rel_to_docs.parts
+            ):
+                continue
+            docs.append((md, str(md.relative_to(repo_root))))
+    for root_doc in ("CLAUDE.md", "ARCHITECTURE.md"):
+        p = repo_root / root_doc
+        if p.is_file():
+            docs.append((p, root_doc))
+    return docs
+
+
+def ingest(force: bool = False, repo_roots: list[Path] | None = None) -> dict:
     load_env()
-    repo_name, commit = project_info()
-    
+    repo_name, _ = project_info()
+
     if not repo_name:
         repo_name = "ai-router"
-        
-    if not commit:
-        # fallback for commit if not in git repo?
-        commit = "unknown"
 
     dsn = os.environ.get("POSTGRES_DSN")
     if not dsn:
         raise RuntimeError("POSTGRES_DSN not set")
-        
+
     stats = {"files_seen": 0, "chunks_written": 0, "chunks_deleted": 0, "skipped": 0}
 
-    # files: .agent/constitution/rules/*.md, docs/**/*.md, CLAUDE.md
+    # files: .agent/constitution/rules/*.md plus per-repo docs for every repo
+    # in code_index.get_repo_roots().
     repo_path = Path.cwd()
 
     # Follow symlinks with resolve() or explicitly checking .agent/constitution
@@ -301,7 +327,7 @@ def ingest(force: bool = False) -> dict:
     rule_files = []
     rules_dir = constitution_dir / "rules"
     if rules_dir.exists():
-        for md in rules_dir.glob("*.md"):
+        for md in sorted(rules_dir.glob("*.md")):
             # DIGEST.md is generated FROM the other rule files. Indexing it
             # duplicates the whole corpus (60 of 292 chunks here) and its
             # copies crowd the canonical rule out of top-k -- the same
@@ -326,36 +352,84 @@ def ingest(force: bool = False) -> dict:
             f"corpus with no constitution."
         )
 
+    constitution_commit = (
+        git_head_commit(constitution_dir.resolve()) if rule_files else "unknown"
+    )
+
+    if repo_roots is None:
+        import code_index
+
+        roots = code_index.get_repo_roots()
+    else:
+        roots = list(repo_roots)
+
+    # Build target items: (doc_repo, filepath, stored_path, file_commit, legacy_bare_path)
+    target_items: list[tuple[str, Path, str, str, str | None]] = []
+    for md in rule_files:
+        try:
+            rel_path = str(md.resolve().relative_to(repo_path.resolve()))
+        except ValueError:
+            rel_path = str(md)
+        target_items.append((repo_name, md, rel_path, constitution_commit, None))
+
+    seen_repos: set[str] = set()
+    for root_dir in roots:
+        if not root_dir.is_dir():
+            continue
+        try:
+            doc_repo = validate_repo_name(root_dir.name)
+        except InvalidRepoIdentity as e:
+            print(f"rules_index: skipping invalid repo root {root_dir}: {e}", file=sys.stderr)
+            continue
+        if doc_repo in seen_repos:
+            continue
+        seen_repos.add(doc_repo)
+
+        doc_commit = git_head_commit(root_dir.resolve())
+        for md, bare_rel in _collect_repo_docs(root_dir):
+            stored_path = f"{doc_repo}/{bare_rel}"
+            legacy_bare = bare_rel if doc_repo == repo_name else None
+            target_items.append((doc_repo, md, stored_path, doc_commit, legacy_bare))
+
     with psycopg.connect(dsn) as conn:
         init_db(conn)
 
-        target_files = list(rule_files)
-
-        docs_dir = repo_path / "docs"
-        if docs_dir.exists():
-            for md in docs_dir.rglob("*.md"):
-                # Translations (docs/fa, *.fa.md) duplicate the canonical
-                # English content; indexing both drowns cross-lingual queries
-                # (a Persian query then only ever hits the Persian mirror,
-                # never the canonical rule text). e5 is multilingual: Persian
-                # queries still match English chunks.
-                if "fa" in md.relative_to(docs_dir).parts or md.name.endswith(".fa.md") or "legacy" in md.relative_to(docs_dir).parts:
+        # Migrate legacy bare ai-router doc paths (e.g. "docs/ARCHITECTURE.md" ->
+        # "ai-router/docs/ARCHITECTURE.md") without creating duplicate chunks.
+        with conn.cursor() as cur:
+            for doc_repo, _fp, stored_path, _fc, legacy_bare in target_items:
+                if not legacy_bare:
                     continue
-                target_files.append(md)
-                
-        claude_md = repo_path / "CLAUDE.md"
-        if claude_md.exists():
-            target_files.append(claude_md)
-            
+                cur.execute(
+                    "UPDATE rules_chunks SET path = %s "
+                    "WHERE repo = %s AND path = %s "
+                    "AND NOT EXISTS ("
+                    "  SELECT 1 FROM rules_chunks WHERE repo = %s AND path = %s"
+                    ")",
+                    (stored_path, doc_repo, legacy_bare, doc_repo, stored_path),
+                )
+                cur.execute(
+                    "DELETE FROM rules_chunks WHERE repo = %s AND path = %s",
+                    (doc_repo, legacy_bare),
+                )
+                cur.execute(
+                    "UPDATE ingested_files SET file_path = %s "
+                    "WHERE collection = 'rules' AND file_path = %s "
+                    "AND NOT EXISTS ("
+                    "  SELECT 1 FROM ingested_files WHERE collection = 'rules' AND file_path = %s"
+                    ")",
+                    (stored_path, legacy_bare, stored_path),
+                )
+                cur.execute(
+                    "DELETE FROM ingested_files WHERE collection = 'rules' AND file_path = %s",
+                    (legacy_bare,),
+                )
+
         model = get_model()
 
-        indexed_paths = []
-        for filepath in target_files:
-            try:
-                rel_path = str(filepath.resolve().relative_to(repo_path.resolve()))
-            except ValueError:
-                rel_path = str(filepath)
-            indexed_paths.append(rel_path)
+        indexed_by_repo: dict[str, list[str]] = {repo_name: []}
+        for doc_repo, filepath, rel_path, file_commit, _legacy_bare in target_items:
+            indexed_by_repo.setdefault(doc_repo, []).append(rel_path)
 
             text = filepath.read_text()
             title = doc_title(filepath, text)
@@ -365,12 +439,15 @@ def ingest(force: bool = False) -> dict:
 
             if not force:
                 with conn.cursor() as cur:
-                    cur.execute("SELECT content_hash FROM ingested_files WHERE collection = 'rules' AND file_path = %s", (rel_path,))
+                    cur.execute(
+                        "SELECT content_hash FROM ingested_files WHERE collection = 'rules' AND file_path = %s",
+                        (rel_path,),
+                    )
                     row = cur.fetchone()
                     if row and row[0] == file_hash:
                         stats["skipped"] += 1
                         continue
-                        
+
             stats["files_seen"] += 1
             chunks = chunk_markdown(text)
             current_shas = []
@@ -381,31 +458,31 @@ def ingest(force: bool = False) -> dict:
                     f"v{EMBED_RECIPE_VERSION}\n{chunk_text}".encode("utf-8")
                 ).hexdigest()
                 current_shas.append(chunk_sha)
-                
+
                 # Check if exists
                 with conn.cursor() as cur:
                     cur.execute(
                         "SELECT id, repo_commit FROM rules_chunks WHERE repo = %s AND path = %s AND chunk_sha = %s",
-                        (repo_name, rel_path, chunk_sha)
+                        (doc_repo, rel_path, chunk_sha),
                     )
                     row = cur.fetchone()
                     if row:
-                        if row[1] != commit:
+                        if row[1] != file_commit:
                             cur.execute(
                                 "UPDATE rules_chunks SET repo_commit = %s WHERE id = %s",
-                                (commit, row[0])
+                                (file_commit, row[0]),
                             )
                         continue
-                    
+
                     # Compute embedding
                     emb = model.embed(
                         [embed_input(rel_path, title, chunk_text)], prefix="passage: "
                     )[0].tolist()
-                    
+
                     cur.execute(
                         "INSERT INTO rules_chunks (repo, path, heading, start_line, chunk, chunk_sha, repo_commit, embedding) "
                         "VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
-                        (repo_name, rel_path, chunk["heading"], chunk["start_line"], chunk_text, chunk_sha, commit, str(emb))
+                        (doc_repo, rel_path, chunk["heading"], chunk["start_line"], chunk_text, chunk_sha, file_commit, str(emb)),
                     )
                     stats["chunks_written"] += 1
 
@@ -414,29 +491,32 @@ def ingest(force: bool = False) -> dict:
             with conn.cursor() as cur:
                 cur.execute(
                     "DELETE FROM rules_chunks WHERE repo = %s AND path = %s AND NOT (chunk_sha = ANY(%s)) RETURNING id",
-                    (repo_name, rel_path, current_shas)
+                    (doc_repo, rel_path, current_shas),
                 )
                 stats["chunks_deleted"] += len(cur.fetchall())
-                
+
                 cur.execute(
                     "INSERT INTO ingested_files (collection, file_path, content_hash, updated_at) "
                     "VALUES ('rules', %s, %s, CURRENT_TIMESTAMP) "
                     "ON CONFLICT (collection, file_path) DO UPDATE SET content_hash = EXCLUDED.content_hash, updated_at = CURRENT_TIMESTAMP",
-                    (rel_path, file_hash)
+                    (rel_path, file_hash),
                 )
 
-        # GC: drop paths that vanished from the corpus entirely.
+        # GC: drop paths that vanished from each swept repo's corpus.
+        all_indexed_paths = [p for paths in indexed_by_repo.values() for p in paths]
         with conn.cursor() as cur:
-            cur.execute(
-                "DELETE FROM rules_chunks WHERE repo = %s AND NOT (path = ANY(%s)) RETURNING id",
-                (repo_name, indexed_paths)
-            )
-            stats["chunks_deleted"] += len(cur.fetchall())
-            
-            cur.execute(
-                "DELETE FROM ingested_files WHERE collection = 'rules' AND NOT (file_path = ANY(%s))",
-                (indexed_paths,)
-            )
+            for doc_repo, repo_paths in indexed_by_repo.items():
+                cur.execute(
+                    "DELETE FROM rules_chunks WHERE repo = %s AND NOT (path = ANY(%s)) RETURNING id",
+                    (doc_repo, repo_paths),
+                )
+                stats["chunks_deleted"] += len(cur.fetchall())
+
+                cur.execute(
+                    "DELETE FROM ingested_files WHERE collection = 'rules' "
+                    "AND file_path LIKE %s AND NOT (file_path = ANY(%s))",
+                    (f"{doc_repo}/%", all_indexed_paths),
+                )
 
         with conn.cursor() as cur:
             cur.execute("SELECT count(*) FROM rules_chunks WHERE repo = %s", (repo_name,))
@@ -536,3 +616,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

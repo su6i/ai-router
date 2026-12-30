@@ -399,3 +399,125 @@ def test_sessionstart_rag_fix_atomic_write(monkeypatch, tmp_path, fake_home):
         assert real_settings.stat().st_mtime == real_mtime_before
     else:
         assert not real_settings.exists()
+
+
+def test_check_installed_only_skills(tmp_path, capsys):
+    const_dir = tmp_path / "constitution" / "skills"
+    const_dir.mkdir(parents=True)
+    (const_dir / "shared.md").write_text("# Shared\n")
+
+    inst_dir = tmp_path / "installed"
+    inst_dir.mkdir()
+    (inst_dir / "shared").mkdir()
+    (inst_dir / "shared" / "SKILL.md").write_text("# Shared\n")
+
+    # No installed-only skills -> OK
+    assert doctor.check_installed_only_skills(
+        installed_root=inst_dir, constitution_skills_dir=const_dir
+    )
+    out = capsys.readouterr().out
+    assert out.startswith("OK  skills-installed-only")
+
+    # Add installed-only skill -> WARN naming it
+    (inst_dir / "rag-production").mkdir()
+    (inst_dir / "rag-production" / "SKILL.md").write_text("# RAG\n")
+    assert doctor.check_installed_only_skills(
+        installed_root=inst_dir, constitution_skills_dir=const_dir
+    )
+    out = capsys.readouterr().out
+    assert out.startswith("WARN  skills-installed-only")
+    assert "rag-production" in out
+
+
+def test_check_constitution_branch(tmp_path, capsys):
+    import subprocess
+
+    def git(cwd, *args):
+        subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True)
+
+    # Create bare "origin" repo and local clone on main
+    origin = tmp_path / "origin.git"
+    origin.mkdir()
+    subprocess.run(["git", "init", "--bare", "-b", "main", str(origin)], check=True, capture_output=True)
+
+    clone = tmp_path / "constitution"
+    subprocess.run(["git", "clone", str(origin), str(clone)], check=True, capture_output=True)
+    git(clone, "config", "user.email", "test@example.com")
+    git(clone, "config", "user.name", "Test")
+    (clone / "README.md").write_text("init\n")
+    git(clone, "add", "README.md")
+    git(clone, "commit", "-m", "init")
+    git(clone, "push", "-u", "origin", "main")
+
+    # On main and synced -> OK
+    assert doctor.check_constitution_branch(constitution_dir=clone)
+    out = capsys.readouterr().out
+    assert out.startswith("OK  constitution-branch")
+
+    # Checked out on feature branch -> WARN
+    git(clone, "checkout", "-b", "fix/unmerged")
+    assert doctor.check_constitution_branch(constitution_dir=clone)
+    out = capsys.readouterr().out
+    assert out.startswith("WARN  constitution-branch")
+    assert "fix/unmerged" in out
+
+    # Back on main, simulate local origin/main ahead by 1 commit (no network)
+    git(clone, "checkout", "main")
+    (clone / "second.md").write_text("second\n")
+    git(clone, "add", "second.md")
+    git(clone, "commit", "-m", "second")
+    git(clone, "update-ref", "refs/remotes/origin/main", "HEAD")
+    git(clone, "reset", "--hard", "HEAD~1")
+
+    assert doctor.check_constitution_branch(constitution_dir=clone)
+    out = capsys.readouterr().out
+    assert out.startswith("WARN  constitution-branch")
+    assert "behind local origin/main" in out
+
+
+def test_check_skills_index_sync(tmp_path, monkeypatch, capsys):
+    import psycopg
+
+    const_dir = tmp_path / "constitution" / "skills"
+    const_dir.mkdir(parents=True)
+    (const_dir / "a.md").write_text("# A\n")
+
+    inst_dir = tmp_path / "installed"
+    (inst_dir / "b" / "references").mkdir(parents=True)
+    (inst_dir / "b" / "SKILL.md").write_text("# B\n")
+    (inst_dir / "b" / "references" / "ref.md").write_text("# Ref\n")
+    (inst_dir / "b" / "references" / "ref.fa.md").write_text("# FA\n")
+    # Expected source count: a.md + b/SKILL.md + b/references/ref.md = 3
+
+    class FakeCursor:
+        def __init__(self, count):
+            self._count = count
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def execute(self, *args, **kwargs): pass
+        def fetchone(self): return (self._count,)
+
+    class FakeConn:
+        def __init__(self, count):
+            self._count = count
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def cursor(self): return FakeCursor(self._count)
+
+    # Matching count -> OK
+    monkeypatch.setattr(psycopg, "connect", lambda *a, **kw: FakeConn(3))
+    assert doctor.check_skills_index_sync(
+        installed_root=inst_dir, constitution_skills_dir=const_dir, dsn="postgresql://dummy"
+    )
+    out = capsys.readouterr().out
+    assert out.startswith("OK  skills-index-sync")
+    assert "(3)" in out
+
+    # Mismatched count -> FAIL
+    monkeypatch.setattr(psycopg, "connect", lambda *a, **kw: FakeConn(1))
+    assert not doctor.check_skills_index_sync(
+        installed_root=inst_dir, constitution_skills_dir=const_dir, dsn="postgresql://dummy"
+    )
+    out = capsys.readouterr().out
+    assert out.startswith("FAIL  skills-index-sync")
+    assert "(1) != source skill files (3)" in out
