@@ -172,6 +172,24 @@ files written/patched, `>=1` rejected), the summary opens with an `ALL BLOCKS
 REJECTED` failure line and a passing `--verify` command is reported as `VACUOUS`,
 never `PASS`, in both the summary and the ledger.
 
+**Filesystem-level `--allow-write` enforcement (NOTE-2026-09-13).**
+`_worker_delegate_inner()` does not trust the runner to honor tool restrictions
+or `--allow-write` on its own. Before invoking the runner,
+`_snapshot_non_allowed_files()` snapshots SHA-256 hashes (and raw bytes up to
+10 MB, with `git checkout -- <path>` fallback for larger files) of every file
+outside the resolved `--allow-write` set, skipping noisy dirs (`.git`, `.venv`,
+`node_modules`, `__pycache__`, caches, `.claude/worktrees`). After every runner
+call (in a `finally` block, so even a crashed runner is cleaned up),
+`_restore_non_allowed_changes()` detects any created, modified, or deleted
+non-allowed file, restores exact pre-run bytes (or unlinks newly created files
+and empty dirs), and verifies the restored hash on disk. Any filesystem scope
+violation fails loudly as `verify_status = "WROTE_OUTSIDE_ALLOW_LIST"` with a
+`WROTE OUTSIDE ALLOW-LIST: <paths>` summary line (even if `--verify` passed)
+and records `scope_violations` / `scope_violation_count` in the ledger;
+`--scorecard` aggregates those per model in the `scope_violations` column.
+Rejected `===FILE:`/`===PATCH:` blocks whose bytes on disk are genuinely
+unchanged are labelled `attempted and blocked (bytes on disk unchanged)`.
+
 **T-954: verify is mandatory, mechanically.** A `delegate_worker`/`delegate_agent`
 call that would write a code file (`.py .js .ts .tsx .jsx .sh .go .rs`) and carries
 no `--verify` aborts BEFORE the provider is ever called — a rejected run costs zero

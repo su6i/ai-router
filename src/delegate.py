@@ -2627,6 +2627,242 @@ def _safe_write_path(rel: str, project_root: Path, allow_patterns: list):
 LARGE_FILE_BYTES = 12_000
 MAX_SHRINK_RATIO = 0.5
 
+# Filesystem-level --allow-write enforcement (NOTE-2026-09-13).
+# Some agentic runners (e.g. agy) can mutate files directly on disk despite
+# tool-restriction prompts, bypassing _safe_write_path() on parsed ===FILE===
+# blocks. We snapshot non-allowed files before invoking the runner, detect
+# any created/modified/deleted file outside --allow-write after the runner
+# returns (even on error), restore exact pre-run bytes (or unlink created
+# files), and fail verification loudly as WROTE_OUTSIDE_ALLOW_LIST.
+_FS_SNAPSHOT_SKIP_DIRS = frozenset({
+    ".git", ".venv", "venv", "node_modules", "__pycache__",
+    ".pytest_cache", ".ruff_cache", ".mypy_cache",
+})
+_FS_SNAPSHOT_MAX_CONTENT_BYTES = 10 * 1024 * 1024
+
+
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while chunk := fh.read(65536):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _is_path_allowed_posix(cand_posix: str, norm_patterns: list[str]) -> bool:
+    if not norm_patterns:
+        return False
+    return any(fnmatch.fnmatch(cand_posix, pat) for pat in norm_patterns)
+
+
+def _should_skip_snapshot_dir(rel_dir_parts: tuple[str, ...], dirname: str) -> bool:
+    if dirname in _FS_SNAPSHOT_SKIP_DIRS:
+        return True
+    if rel_dir_parts == (".claude",) and dirname == "worktrees":
+        return True
+    return False
+
+
+def _router_state_paths() -> tuple[set[Path], set[Path]]:
+    """Return (ignored_files, ignored_dirs) for ai-router's own runtime state.
+
+    In production these live in the vault outside the project repo, but in
+    isolated tests they may be pointed inside project_root (tmp_path).
+    Excluding them prevents the fs-enforcement guard from reverting the
+    router's own audit/session/cache writes.
+    """
+    files = {p.resolve() for p in (AUDIT, CACHE, WORKER_SESSIONS) if isinstance(p, Path)}
+    dirs = {SESSIONS.resolve()} if isinstance(SESSIONS, Path) else set()
+    return files, dirs
+
+
+def _snapshot_non_allowed_files(
+    project_root: Path, allow_patterns: list[str]
+) -> tuple[dict[str, tuple[str, bytes | None]], set[str]]:
+    """Capture {rel_posix: (sha256, bytes_or_None)} for non-allowed files under project_root.
+
+    Files larger than _FS_SNAPSHOT_MAX_CONTENT_BYTES still have their SHA-256
+    recorded so any change is detected; bytes are None and restore falls back
+    to `git checkout -- <rel>`.
+    """
+    root = project_root.resolve()
+    if not root.exists():
+        return {}, set()
+    norm_patterns = [np for p in allow_patterns if (np := _normalize_allow_pattern(p, root))]
+    ignored_files, ignored_dirs = _router_state_paths()
+    snapshot: dict[str, tuple[str, bytes | None]] = {}
+    pre_dirs: set[str] = set()
+
+    for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+        dp = Path(dirpath)
+        try:
+            rel_dir = dp.relative_to(root)
+        except ValueError:
+            dirnames[:] = []
+            continue
+        rel_parts = () if rel_dir == Path(".") else rel_dir.parts
+        dirnames[:] = [
+            d for d in sorted(dirnames)
+            if not _should_skip_snapshot_dir(rel_parts, d)
+            and (dp / d).resolve() not in ignored_dirs
+        ]
+        for d in dirnames:
+            pre_dirs.add((rel_dir / d).as_posix() if rel_parts else d)
+
+        for fname in sorted(filenames):
+            fpath = dp / fname
+            if fpath.is_symlink():
+                continue
+            try:
+                if not fpath.is_file():
+                    continue
+                cand = fpath.resolve()
+                if cand in ignored_files:
+                    continue
+                if not (cand == root or root in cand.parents):
+                    continue
+                if _is_path_allowed_posix(cand.as_posix(), norm_patterns):
+                    continue
+                rel = fpath.relative_to(root).as_posix()
+                st = fpath.stat()
+                if st.st_size <= _FS_SNAPSHOT_MAX_CONTENT_BYTES:
+                    raw = fpath.read_bytes()
+                    digest = hashlib.sha256(raw).hexdigest()
+                    snapshot[rel] = (digest, raw)
+                else:
+                    digest = _file_sha256(fpath)
+                    snapshot[rel] = (digest, None)
+            except OSError:
+                continue
+
+    return snapshot, pre_dirs
+
+
+def _git_restore_file(root: Path, rel: str) -> bool:
+    try:
+        r = subprocess.run(
+            ["git", "-C", str(root), "checkout", "--", rel],
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def _restore_non_allowed_changes(
+    project_root: Path,
+    allow_patterns: list[str],
+    snapshot: dict[str, tuple[str, bytes | None]],
+    pre_dirs: set[str],
+) -> list[dict]:
+    """Compare current non-allowed files against snapshot, restore violations, and verify.
+
+    Returns a sorted list of violation dicts:
+      {"path": rel_posix, "kind": "created"|"modified"|"deleted", "restored": bool}
+    """
+    root = project_root.resolve()
+    if not root.exists():
+        return []
+    norm_patterns = [np for p in allow_patterns if (np := _normalize_allow_pattern(p, root))]
+    ignored_files, ignored_dirs = _router_state_paths()
+
+    current: dict[str, str] = {}
+    new_dirs: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+        dp = Path(dirpath)
+        try:
+            rel_dir = dp.relative_to(root)
+        except ValueError:
+            dirnames[:] = []
+            continue
+        rel_parts = () if rel_dir == Path(".") else rel_dir.parts
+        dirnames[:] = [
+            d for d in sorted(dirnames)
+            if not _should_skip_snapshot_dir(rel_parts, d)
+            and (dp / d).resolve() not in ignored_dirs
+        ]
+        for d in dirnames:
+            d_rel = (rel_dir / d).as_posix() if rel_parts else d
+            if d_rel not in pre_dirs:
+                new_dirs.append(dp / d)
+
+        for fname in sorted(filenames):
+            fpath = dp / fname
+            if fpath.is_symlink():
+                continue
+            try:
+                if not fpath.is_file():
+                    continue
+                cand = fpath.resolve()
+                if cand in ignored_files:
+                    continue
+                if not (cand == root or root in cand.parents):
+                    continue
+                if _is_path_allowed_posix(cand.as_posix(), norm_patterns):
+                    continue
+                rel = fpath.relative_to(root).as_posix()
+                current[rel] = _file_sha256(fpath)
+            except OSError:
+                continue
+
+    violations: list[dict] = []
+
+    # Created non-allowed files: unlink and confirm gone.
+    for rel in sorted(set(current) - set(snapshot)):
+        target = root / rel
+        restored = False
+        try:
+            target.unlink(missing_ok=True)
+            restored = not target.exists()
+        except OSError:
+            restored = False
+        violations.append({"path": rel, "kind": "created", "restored": restored})
+
+    # Deleted non-allowed files: restore bytes (or git checkout fallback) and verify hash.
+    for rel in sorted(set(snapshot) - set(current)):
+        pre_sha, raw = snapshot[rel]
+        target = root / rel
+        restored = False
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if raw is not None:
+                target.write_bytes(raw)
+            else:
+                _git_restore_file(root, rel)
+            restored = target.exists() and _file_sha256(target) == pre_sha
+        except OSError:
+            restored = False
+        violations.append({"path": rel, "kind": "deleted", "restored": restored})
+
+    # Modified non-allowed files: restore bytes (or git checkout fallback) and verify hash.
+    for rel in sorted(set(snapshot) & set(current)):
+        pre_sha, raw = snapshot[rel]
+        if current[rel] == pre_sha:
+            continue
+        target = root / rel
+        restored = False
+        try:
+            if raw is not None:
+                target.write_bytes(raw)
+            else:
+                _git_restore_file(root, rel)
+            restored = target.exists() and _file_sha256(target) == pre_sha
+        except OSError:
+            restored = False
+        violations.append({"path": rel, "kind": "modified", "restored": restored})
+
+    # Remove newly created empty directories deepest-first when cleaning up created files.
+    if any(v["kind"] == "created" for v in violations):
+        for dpath in sorted(new_dirs, key=lambda p: len(p.parts), reverse=True):
+            try:
+                if dpath.exists() and not any(dpath.iterdir()):
+                    dpath.rmdir()
+            except OSError:
+                continue
+
+    violations.sort(key=lambda v: v["path"])
+    return violations
+
 
 def _human_size(n: int) -> str:
     return f"{n}b" if n < 1024 else f"{n / 1024:.1f}k"
@@ -3134,7 +3370,8 @@ def _format_worker_summary(written, rejected, verify_cmd, verify_status, attempt
                             max_attempts, elapsed, summary, total_files, cost,
                             echoed_model, fail_tail, hit_rates, patched=(),
                             token_alarm: str | None = None,
-                            zwnj_regressions: list[tuple[str, int, int]] | None = None):
+                            zwnj_regressions: list[tuple[str, int, int]] | None = None,
+                            fs_violations: list[dict] | None = None):
     def fmt_written(items):
         return ", ".join(f"{p} ({_human_size(sz)})" for p, sz in items) if items else "(none)"
 
@@ -3143,11 +3380,31 @@ def _format_worker_summary(written, rejected, verify_cmd, verify_status, attempt
             f"{p} ({_human_size(sz)}, {'+' if d >= 0 else ''}{d}b)" for p, sz, d in items
         ) if items else "(none)"
 
+    violated_map = {v["path"]: v for v in (fs_violations or ())}
+
     def fmt_rejected(items):
-        return ", ".join(f"REJECTED: {p} ({reason})" for p, reason in items) if items else "(none)"
+        if not items:
+            return "(none)"
+        parts = []
+        for p, reason in items:
+            if p in violated_map:
+                v = violated_map[p]
+                state = "restored on disk" if v.get("restored") else "RESTORE FAILED — check disk"
+                parts.append(f"WROTE OUTSIDE ALLOW-LIST: {p} ({v.get('kind', 'modified')}; {state})")
+            else:
+                parts.append(f"REJECTED: {p} ({reason} — attempted and blocked (bytes on disk unchanged))")
+        return ", ".join(parts)
 
     lines = []
-    if not written and not patched and (total_files > 0 or rejected):
+    if fs_violations:
+        v_paths = ", ".join(sorted(violated_map))
+        v_details = ", ".join(
+            f"{v['path']} ({v.get('kind', 'modified')}, "
+            f"{'restored' if v.get('restored') else 'RESTORE FAILED'})"
+            for v in sorted(violated_map.values(), key=lambda x: x["path"])
+        )
+        lines.append(f"status        : WROTE OUTSIDE ALLOW-LIST: {v_paths} — verify FAILED [{v_details}]")
+    elif not written and not patched and (total_files > 0 or rejected):
         # Owner decree 2026-07-27 / T-1010: a run where every block was
         # rejected (e.g. forbidden large-file rewrite or allow-write mismatch)
         # must ALWAYS open with a loud failure line — never read as a quiet
@@ -3353,6 +3610,17 @@ def _worker_delegate_inner(task: str, model: str, files_arg: str, allow_write_ar
         except Exception as log_err:
             logger.warning(f"Could not write {v_status} ledger row: {log_err}")
 
+    # Snapshot non-allowed files before any runner call (NOTE-2026-09-13).
+    pre_fs_snapshot, pre_fs_dirs = _snapshot_non_allowed_files(project_root, allow_patterns)
+    fs_violations_by_path: dict[str, dict] = {}
+
+    def _check_and_restore_fs():
+        found = _restore_non_allowed_changes(
+            project_root, allow_patterns, pre_fs_snapshot, pre_fs_dirs
+        )
+        for v in found:
+            fs_violations_by_path[v["path"]] = v
+
     def call_once():
         nonlocal total_cost, total_pin, total_pout, total_cache, echoed_model
         _check_quota_before_dispatch(cur_channel, model)
@@ -3377,6 +3645,8 @@ def _worker_delegate_inner(task: str, model: str, files_arg: str, allow_write_ar
                         _record_channel_quota_exhausted(cur_channel, model, resets_in=resets_in)
                         raise QuotaExhaustedError(format_quota_exhausted(cur_channel, model, resets_in)) from e
                 raise
+            finally:
+                _check_and_restore_fs()
 
         total_cost += compute_token_cost(spec, pin, pout, cache)
         total_pin += pin
@@ -3480,6 +3750,13 @@ def _worker_delegate_inner(task: str, model: str, files_arg: str, allow_write_ar
     if not written and not patched and rejected and verify_status == "PASS":
         verify_status = "VACUOUS"
 
+    # NOTE-2026-09-13: any direct filesystem write outside --allow-write is a
+    # hard verify failure even when --verify would otherwise pass (or was skipped).
+    fs_violations = sorted(fs_violations_by_path.values(), key=lambda v: v["path"])
+    violated_paths = [v["path"] for v in fs_violations]
+    if fs_violations:
+        verify_status = "WROTE_OUTSIDE_ALLOW_LIST"
+
     project, commit = project_info()
     
     self_fix_rounds = 0
@@ -3513,7 +3790,8 @@ def _worker_delegate_inner(task: str, model: str, files_arg: str, allow_write_ar
                         workdir=str(project_root.resolve()),
                         channel=cur_channel, ladder_rung=ladder_rung, fallback_reason=fallback_reason,
                         max_tokens_per_run=_effective_token_budget,
-                        unlimited_tokens_reason=unlimited_tokens_reason)
+                        unlimited_tokens_reason=unlimited_tokens_reason,
+                        scope_violations=violated_paths)
 
     _run_total_tokens = total_pin + total_pout + total_cache
     _token_alarm = None
@@ -3530,7 +3808,8 @@ def _worker_delegate_inner(task: str, model: str, files_arg: str, allow_write_ar
                                   elapsed, summary, total_files, total_cost,
                                   echoed_model, fail_output, hit_rates, patched=patched,
                                   token_alarm=_token_alarm,
-                                  zwnj_regressions=zwnj_regressions)
+                                  zwnj_regressions=zwnj_regressions,
+                                  fs_violations=fs_violations)
 
 
 def _write_worker_audit(model, echoed, project, commit, written, rejected,
@@ -3541,7 +3820,8 @@ def _write_worker_audit(model, echoed, project, commit, written, rejected,
                         cost_equiv_basis=None, no_verify_reason=None, workdir=None,
                         channel=None, ladder_rung=None, fallback_reason=None,
                         error_reason=None, max_tokens_per_run=None,
-                        unlimited_tokens_reason=None):
+                        unlimited_tokens_reason=None,
+                        scope_violations=None):
     audit_file = AUDIT
     audit_file.parent.mkdir(parents=True, exist_ok=True)
     rec = {
@@ -3597,6 +3877,9 @@ def _write_worker_audit(model, echoed, project, commit, written, rejected,
         rec["latency_s"] = latency_s
     if cost_usd_equiv is not None:
         rec["cost_usd_equiv"] = cost_usd_equiv
+    if scope_violations:
+        rec["scope_violations"] = list(scope_violations)
+        rec["scope_violation_count"] = len(scope_violations)
     if cost_equiv_basis is not None:
         rec["cost_equiv_basis"] = cost_equiv_basis
     if error_reason is not None:
@@ -3901,7 +4184,7 @@ def delegate(prompt: str, model: str, session: str = "", system: str = "",
             f"|'minimax' if you accept the spend."
         ) from e
 
-def _write_agent_audit(model, echoed, project, commit, files_changed_count, verify_status, cost_usd, cost_unknown, quota_channel, via=None, runner=None, exit_code=None, run_id=None, premium_requests=None, latency_s=None, cost_usd_equiv=None, cost_equiv_basis=None, no_verify_reason=None):
+def _write_agent_audit(model, echoed, project, commit, files_changed_count, verify_status, cost_usd, cost_unknown, quota_channel, via=None, runner=None, exit_code=None, run_id=None, premium_requests=None, latency_s=None, cost_usd_equiv=None, cost_equiv_basis=None, no_verify_reason=None, scope_violations=None):
     AUDIT.parent.mkdir(parents=True, exist_ok=True)
     rec = {
         "ts": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
@@ -3931,6 +4214,9 @@ def _write_agent_audit(model, echoed, project, commit, files_changed_count, veri
         rec["cost_usd_equiv"] = cost_usd_equiv
     if cost_equiv_basis is not None:
         rec["cost_equiv_basis"] = cost_equiv_basis
+    if scope_violations:
+        rec["scope_violations"] = list(scope_violations)
+        rec["scope_violation_count"] = len(scope_violations)
     if via is not None:
         rec["via"] = via
     with AUDIT.open("a") as fh:

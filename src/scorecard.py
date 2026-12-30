@@ -117,6 +117,8 @@ def show_scorecard(audit_path, since: str | None = None) -> str:
                 "runs": 0,
                 "code_runs": 0,
                 "unverified_count": 0,
+                "scope_violation_count": 0,
+                "scope_violation_runs": 0,
                 "verify_pass": 0,
                 "verify_total": 0,
                 "timeouts": 0,
@@ -159,7 +161,7 @@ def show_scorecard(audit_path, since: str | None = None) -> str:
 
             v_status = rec.get("verify_status")
             v_status_upper = v_status.upper() if isinstance(v_status, str) else ""
-            if v_status_upper in ("PASS", "FAIL"):
+            if v_status_upper in ("PASS", "FAIL", "WROTE_OUTSIDE_ALLOW_LIST"):
                 stats["verify_total"] += 1
                 if v_status_upper == "PASS":
                     stats["verify_pass"] += 1
@@ -174,6 +176,18 @@ def show_scorecard(audit_path, since: str | None = None) -> str:
             elif v_status_upper == "REJECTED":
                 stats["rejected"] += 1
                 total_rejected += 1
+
+            svc = rec.get("scope_violation_count")
+            sv_list = rec.get("scope_violations")
+            if isinstance(svc, int) and not isinstance(svc, bool) and svc > 0:
+                stats["scope_violation_count"] += svc
+                stats["scope_violation_runs"] += 1
+            elif isinstance(sv_list, list) and len(sv_list) > 0:
+                stats["scope_violation_count"] += len(sv_list)
+                stats["scope_violation_runs"] += 1
+            elif v_status_upper == "WROTE_OUTSIDE_ALLOW_LIST":
+                stats["scope_violation_count"] += 1
+                stats["scope_violation_runs"] += 1
 
             if mode in ("worker", "agent") and v_status_upper not in ("TIMEOUT", "TIMEOUT_QUOTA", "REJECTED"):
                 stats["code_runs"] += 1
@@ -234,7 +248,7 @@ def show_scorecard(audit_path, since: str | None = None) -> str:
         return "(no scorecard data yet)"
 
     headers = [
-        "model", "runs", "verify_pass", "%unverified", "timeouts", "avg_attempts", "self_fix_rate",
+        "model", "runs", "verify_pass", "%unverified", "timeouts", "scope_violations", "avg_attempts", "self_fix_rate",
         "avg_latency_s", "in_tokens", "out_tokens", "tok/run", "real_usd", "equiv_usd", "quality"
     ]
     rows = []
@@ -243,6 +257,8 @@ def show_scorecard(audit_path, since: str | None = None) -> str:
             "runs": 0,
             "code_runs": 0,
             "unverified_count": 0,
+            "scope_violation_count": 0,
+            "scope_violation_runs": 0,
             "verify_pass": 0,
             "verify_total": 0,
             "timeouts": 0,
@@ -279,6 +295,11 @@ def show_scorecard(audit_path, since: str | None = None) -> str:
             )
         else:
             col_timeouts = "-"
+        col_scope = (
+            f"{s['scope_violation_count']} ({s['scope_violation_runs']}r)"
+            if s["scope_violation_runs"] > 0
+            else "-"
+        )
         col_attempts = f"{(s['attempts_sum'] / s['attempts_count']):.2f}" if s["attempts_count"] > 0 else "-"
         col_self_fix = (
             f"{(s['self_fix_rounds_triggered'] / s['self_fix_rounds_total'] * 100):.1f}%"
@@ -303,7 +324,7 @@ def show_scorecard(audit_path, since: str | None = None) -> str:
         col_quality = f"{(sum(q_list) / len(q_list)):.2f} (n={len(q_list)})" if q_list else "-"
 
         rows.append([
-            col_model, col_runs, col_verify, col_unverified, col_timeouts, col_attempts, col_self_fix,
+            col_model, col_runs, col_verify, col_unverified, col_timeouts, col_scope, col_attempts, col_self_fix,
             col_latency, col_in, col_out, col_tok_per_run, col_real, col_equiv, col_quality
         ])
 
