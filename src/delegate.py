@@ -1941,23 +1941,73 @@ def parse_worker_response(text: str):
     return files, patches, summary
 
 
+def _normalize_allow_pattern(pat: str, root: Path) -> str:
+    """Normalize an --allow-write glob pattern against the resolved workdir."""
+    p_norm = pat.strip().replace("\\", "/")
+    if not p_norm:
+        return ""
+    p_obj = Path(p_norm)
+    if p_obj.is_absolute():
+        return p_obj.resolve().as_posix()
+    return (root / p_norm).resolve().as_posix()
+
+
+def _classify_rejection(reason: str) -> str:
+    """Classify a rejection reason for structured ledger logging."""
+    r = reason.lower()
+    outside = "outside workdir" in r
+    not_allowed = "allow-write" in r
+    if outside and not_allowed:
+        return "both"
+    if outside:
+        return "outside_workdir"
+    if not_allowed:
+        return "not_in_allow_write"
+    return "other"
+
+
 def _safe_write_path(rel: str, project_root: Path, allow_patterns: list):
-    """Path safety per SPEC v1. Returns (resolved_path, None) or (None, reason)."""
+    """Path safety per SPEC v1 (T-1010). Returns (resolved_path, None) or (None, reason).
+
+    Both the worker-reported path and every --allow-write pattern are
+    normalized against the resolved dispatch workdir before comparison so
+    absolute and relative spellings of the same location behave identically.
+    Symlinks are resolved before checking containment.
+    """
     if not rel:
         return None, "empty path"
     norm = rel.replace("\\", "/")
-    if norm.startswith("/") or (len(norm) > 1 and norm[1] == ":"):
-        return None, "absolute path"
-    if ".." in norm.split("/"):
-        return None, "path traversal (..)"
-    if not allow_patterns:
-        return None, "no --allow-write patterns given"
-    if not any(fnmatch.fnmatch(norm, pat) for pat in allow_patterns):
-        return None, "not covered by --allow-write"
     root = project_root.resolve()
-    candidate = (root / norm).resolve()
-    if candidate != root and root not in candidate.parents:
-        return None, "escapes project root"
+    is_win_abs = len(norm) > 1 and norm[1] == ":"
+    raw_path = Path(norm)
+    if is_win_abs:
+        candidate = raw_path
+        in_workdir = False
+        mechanism = "absolute path"
+    elif raw_path.is_absolute():
+        candidate = raw_path.resolve()
+        in_workdir = candidate == root or root in candidate.parents
+        mechanism = "absolute path"
+    else:
+        candidate = (root / norm).resolve()
+        in_workdir = candidate == root or root in candidate.parents
+        mechanism = ".. traversal" if ".." in norm.split("/") else "symlink"
+
+    norm_patterns = [np for p in allow_patterns if (np := _normalize_allow_pattern(p, root))]
+    if not norm_patterns:
+        allow_ok = False
+        allow_err = "no --allow-write patterns given"
+    else:
+        cand_posix = candidate.as_posix()
+        allow_ok = any(fnmatch.fnmatch(cand_posix, pat) for pat in norm_patterns)
+        allow_err = "not covered by --allow-write" if not allow_ok else None
+
+    if not in_workdir:
+        if not allow_ok:
+            return None, f"outside workdir ({mechanism}) and {allow_err}: resolved={candidate} workdir={root}"
+        return None, f"outside workdir ({mechanism}): resolved={candidate} workdir={root}"
+    if not allow_ok:
+        return None, allow_err
     return candidate, None
 
 
@@ -2383,6 +2433,13 @@ def _format_worker_summary(written, rejected, verify_cmd, verify_status, attempt
         return ", ".join(f"REJECTED: {p} ({reason})" for p, reason in items) if items else "(none)"
 
     lines = []
+    if not written and not patched and (total_files > 0 or rejected):
+        # Owner decree 2026-07-27 / T-1010: a run where every block was
+        # rejected (e.g. forbidden large-file rewrite or allow-write mismatch)
+        # must ALWAYS open with a loud failure line — never read as a quiet
+        # success or a vacuous PASS.
+        suffix = " (verify VACUOUS)" if verify_status == "VACUOUS" else ""
+        lines.append(f"status        : ALL BLOCKS REJECTED — nothing written, this is a FAILURE{suffix}")
     if token_alarm:
         lines.append(token_alarm)
     if zwnj_regressions:
@@ -2399,11 +2456,6 @@ def _format_worker_summary(written, rejected, verify_cmd, verify_status, attempt
                 f"⚠️  ZWNJ WARNING: half-spaces (U+200C) dropped in: {details} "
                 "(worker-model generation loss — verify/restore before committing)"
             )
-    if not written and not patched and total_files > 0:
-        # Owner decree 2026-07-27: a run where every block was rejected
-        # (e.g. every FILE was a forbidden large-file rewrite) must NOT read
-        # as a quiet success — the caller must see this as a failure.
-        lines.append("status        : ALL BLOCKS REJECTED — nothing written, this is a FAILURE")
     lines.extend([
         f"files written : {fmt_written(written)}",
         f"files patched : {fmt_patched(patched)}",
@@ -2656,6 +2708,11 @@ def _worker_delegate_inner(task: str, model: str, files_arg: str, allow_write_ar
                 rejected.extend(more_rejected)
                 total_files += len(retry_files) + len(retry_patches)
 
+    # T-1010: a verify command that passed over an unchanged tree because every
+    # attempted write was rejected is vacuous, never a PASS.
+    if not written and not patched and rejected and verify_status == "PASS":
+        verify_status = "VACUOUS"
+
     project, commit = project_info()
     
     self_fix_rounds = 0
@@ -2685,7 +2742,8 @@ def _worker_delegate_inner(task: str, model: str, files_arg: str, allow_write_ar
                         agy_conversation_id=agy_conversation_id, agy_num_turns=agy_num_turns,
                         agy_duration_s=agy_duration_s, pin=total_pin, pout=total_pout, cache=total_cache,
                         latency_s=_worker_latency_s, cost_usd_equiv=_worker_eq_cost,
-                        cost_equiv_basis=_worker_eq_basis, no_verify_reason=no_verify_reason)
+                        cost_equiv_basis=_worker_eq_basis, no_verify_reason=no_verify_reason,
+                        workdir=str(project_root.resolve()))
 
     _run_total_tokens = total_pin + total_pout + total_cache
     _token_alarm = None
@@ -2710,7 +2768,7 @@ def _write_worker_audit(model, echoed, project, commit, written, rejected,
                         cost_unknown=False, self_fix_rounds=0, self_fix_outcome="skipped",
                         agy_conversation_id=None, agy_num_turns=None, agy_duration_s=None,
                         pin=0, pout=0, cache=0, latency_s=None, cost_usd_equiv=None,
-                        cost_equiv_basis=None, no_verify_reason=None):
+                        cost_equiv_basis=None, no_verify_reason=None, workdir=None):
     AUDIT.parent.mkdir(parents=True, exist_ok=True)
     rec = {
         "ts": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
@@ -2723,8 +2781,13 @@ def _write_worker_audit(model, echoed, project, commit, written, rejected,
         "in": pin, "out": pout, "cache": cache,
         "cost_usd": round(cost, 6), "cached": False,
         "mode": "worker",
+        "workdir": workdir,
         "files_written": [p for p, _ in written],
         "files_rejected": [p for p, _ in rejected],
+        "rejection_reasons": [
+            {"path": p, "reason": reason, "category": _classify_rejection(reason)}
+            for p, reason in rejected
+        ],
         "verify_cmd": verify_cmd, "verify_status": verify_status,
         "verify_present": verify_status != "SKIPPED",
         "no_verify_reason": no_verify_reason,

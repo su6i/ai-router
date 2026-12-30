@@ -156,6 +156,21 @@ has no automatic signal, so the layer-2 reviewer appends its own verdict record
 (`--score`, quality 1-5 plus a one-line note), and `--scorecard` joins all of it into
 one row per model.
 
+**Worker write-path sandbox & `--allow-write` (T-1010).** Every worker write
+(`===FILE:` and `===PATCH:`) passes through `_safe_write_path()` in `src/delegate.py`.
+Both the worker-reported path and every `--allow-write` pattern are normalized
+against the **resolved dispatch workdir** (`project_root.resolve()`, never process
+CWD or the router module's own repo) before `fnmatch` comparison, so relative and
+absolute spellings of the same location behave identically. Symlinks are resolved
+before containment is checked; any escape via `..`, an absolute path outside the
+workdir, or a symlink pointing outside is rejected with a single-line reason naming
+both `resolved=<path>` and `workdir=<path>`. The audit ledger records `workdir`
+and structured `rejection_reasons` (`outside_workdir` / `not_in_allow_write` /
+`both` / `other`) on every worker row. When every attempted write is rejected (zero
+files written/patched, `>=1` rejected), the summary opens with an `ALL BLOCKS
+REJECTED` failure line and a passing `--verify` command is reported as `VACUOUS`,
+never `PASS`, in both the summary and the ledger.
+
 **T-954: verify is mandatory, mechanically.** A `delegate_worker`/`delegate_agent`
 call that would write a code file (`.py .js .ts .tsx .jsx .sh .go .rs`) and carries
 no `--verify` aborts BEFORE the provider is ever called — a rejected run costs zero

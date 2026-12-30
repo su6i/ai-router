@@ -215,6 +215,123 @@ def test_safe_write_path_accepts_matching_glob(tmp_path):
     assert path == (tmp_path / "src" / "foo.py").resolve()
 
 
+def test_safe_write_path_normalizes_absolute_and_relative_allow_write(tmp_path):
+    """T-1010 / Evidence 1b: absolute --allow-write and relative --allow-write
+    must behave identically for the same location, and absolute worker paths
+    pointing inside the dispatch workdir must resolve to the same target."""
+    abs_glob = str(tmp_path / "src" / "**")
+    abs_exact = str(tmp_path / "src" / "foo.py")
+    expected = (tmp_path / "src" / "foo.py").resolve()
+
+    p1, e1 = d._safe_write_path("src/foo.py", tmp_path, [abs_glob])
+    assert e1 is None and p1 == expected
+
+    p2, e2 = d._safe_write_path("src/foo.py", tmp_path, [abs_exact])
+    assert e2 is None and p2 == expected
+
+    p3, e3 = d._safe_write_path(abs_exact, tmp_path, ["src/**"])
+    assert e3 is None and p3 == expected
+
+    p4, e4 = d._safe_write_path(abs_exact, tmp_path, [abs_glob])
+    assert e4 is None and p4 == expected
+
+
+def test_safe_write_path_relative_resolves_against_workdir_not_cwd(tmp_path, monkeypatch):
+    """T-1010: relative paths resolve against project_root, never process CWD."""
+    cwd_dir = tmp_path / "cwd_dir"
+    workdir = tmp_path / "workdir"
+    cwd_dir.mkdir()
+    workdir.mkdir()
+    monkeypatch.chdir(cwd_dir)
+
+    path, err = d._safe_write_path("src/a.py", workdir, ["src/**"])
+    assert err is None
+    assert path == (workdir / "src" / "a.py").resolve()
+    assert not (cwd_dir / "src" / "a.py").exists()
+
+
+def test_write_files_two_workdirs_same_relative_path(tmp_path):
+    """T-1010: identical relative path dispatched into two workdirs lands in two trees."""
+    wt1 = tmp_path / "wt1"
+    wt2 = tmp_path / "wt2"
+    wt1.mkdir()
+    wt2.mkdir()
+
+    w1, r1 = d._write_files([("src/item.py", "v = 1\n")], wt1, [str(wt1 / "src" / "**")])
+    w2, r2 = d._write_files([("src/item.py", "v = 2\n")], wt2, ["src/**"])
+
+    assert r1 == [] and r2 == []
+    assert [p for p, _ in w1] == ["src/item.py"]
+    assert [p for p, _ in w2] == ["src/item.py"]
+    assert (wt1 / "src" / "item.py").read_text() == "v = 1\n"
+    assert (wt2 / "src" / "item.py").read_text() == "v = 2\n"
+
+
+def test_safe_write_path_escape_reasons_name_resolved_and_workdir(tmp_path):
+    """T-1010 DoD 3: .., absolute, and symlink escapes all return a single-line
+    reason naming both the resolved path and the workdir."""
+    workdir = tmp_path / "wt"
+    outside = tmp_path / "outside"
+    workdir.mkdir()
+    outside.mkdir()
+    (workdir / "src").mkdir()
+    target = outside / "evil.py"
+    target.write_text("x = 1\n")
+    link = workdir / "src" / "link.py"
+    link.symlink_to(target)
+
+    # 1. .. escape
+    p_dd, e_dd = d._safe_write_path("../outside/evil.py", workdir, ["src/**"])
+    assert p_dd is None
+    assert "\n" not in e_dd
+    assert "outside workdir" in e_dd
+    assert str(target.resolve()) in e_dd
+    assert str(workdir.resolve()) in e_dd
+    assert d._classify_rejection(e_dd) == "both"
+
+    # 2. absolute escape
+    p_abs, e_abs = d._safe_write_path(str(target), workdir, ["**"])
+    assert p_abs is None
+    assert "\n" not in e_abs
+    assert "outside workdir" in e_abs
+    assert "absolute" in e_abs
+    assert str(target.resolve()) in e_abs
+    assert str(workdir.resolve()) in e_abs
+
+    # 3. symlink escape (even though link path matches allow-write!)
+    p_sym, e_sym = d._safe_write_path("src/link.py", workdir, ["src/**"])
+    assert p_sym is None
+    assert "\n" not in e_sym
+    assert "outside workdir" in e_sym
+    assert "symlink" in e_sym
+    assert str(target.resolve()) in e_sym
+    assert str(workdir.resolve()) in e_sym
+
+
+def test_worker_delegate_all_rejected_reports_vacuous_not_pass(tmp_path, monkeypatch):
+    """T-1010 DoD 5: zero-write dispatch with rejected blocks must report
+    verify_status=VACUOUS (never PASS) and state failure on the first line."""
+    response = "===FILE: src/foo.py===\nx = 1\n===END FILE===\n"
+    monkeypatch.setattr(d, "call_gemini", fake_caller([response]))
+
+    out = d.worker_delegate(
+        "add foo()", "test-gemini", files_arg="src/foo.py", allow_write_arg="docs/**",
+        verify_cmd="true", retries=0, project_root=tmp_path)
+
+    first_line = out.splitlines()[0]
+    assert "ALL BLOCKS REJECTED" in first_line
+    assert "FAILURE" in first_line
+    assert "VACUOUS" in out
+    assert "→ PASS" not in out
+
+    rec = json.loads(d.AUDIT.read_text().strip().splitlines()[-1])
+    assert rec["verify_status"] == "VACUOUS"
+    assert rec["workdir"] == str(tmp_path.resolve())
+    assert rec["files_written"] == []
+    assert rec["files_rejected"] == ["src/foo.py"]
+    assert rec["rejection_reasons"][0]["category"] == "not_in_allow_write"
+
+
 # ---- _write_files: exact bytes -------------------------------------------------
 
 def test_write_files_exact_bytes_and_adds_trailing_newline(tmp_path):
